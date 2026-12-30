@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from polyweather.config import (
 _REPO_PAIR_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _HTTPS_GITHUB_RE = re.compile(r"^https?://(?:www\.)?github\.com/([^/\s]+/[^/\s?#]+?)(?:\.git)?/?$", re.IGNORECASE)
 _SSH_GITHUB_RE = re.compile(r"^git@github\.com:([^/\s]+/[^/\s]+?)(?:\.git)?/?$", re.IGNORECASE)
+_PREFS_LOCK = threading.Lock()
 
 
 def parse_github_repo(repo_or_url: str) -> str:
@@ -98,8 +100,18 @@ def load_local_prefs(path: Path | str = LOCAL_PREFS_PATH) -> LocalPrefs:
 def save_local_prefs(prefs: LocalPrefs, path: Path | str = LOCAL_PREFS_PATH) -> None:
     """Atomically persist machine-local preferences to JSON."""
     p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
     prefs.normalized()
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(prefs.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, p)
+    payload = json.dumps(prefs.to_dict(), indent=2, ensure_ascii=False)
+    with _PREFS_LOCK:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, p)
+        except BaseException:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            raise

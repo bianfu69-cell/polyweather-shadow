@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import sqlite3
+import threading
 import time
+import urllib.parse
+import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -17,6 +21,7 @@ from polyweather.storage.db import TerminalDB, utc_now_iso
 from polyweather.storage.local_prefs import LocalPrefs, parse_github_repo, save_local_prefs
 
 _SQLITE_MAGIC = b"SQLite format 3\x00"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _USER_AGENT = "PolyWeatherTerminal/1.0 CloudSync"
 
 
@@ -31,7 +36,8 @@ def build_release_asset_url(
     if not norm_repo:
         raise ValueError(f"Invalid GitHub repository: {repo!r}")
     norm_tag = str(tag or CLOUD_SYNC_DEFAULT_TAG).strip() or CLOUD_SYNC_DEFAULT_TAG
-    url = f"https://github.com/{norm_repo}/releases/download/{norm_tag}/{filename}"
+    escaped_tag = urllib.parse.quote(norm_tag, safe="")
+    url = f"https://github.com/{norm_repo}/releases/download/{escaped_tag}/{filename}"
     if cache_bust:
         url = f"{url}?t={int(time.time())}"
     return url
@@ -89,11 +95,17 @@ def download_cloud_db(
     expected_sha256: str = "",
     tag: str = CLOUD_SYNC_DEFAULT_TAG,
     proxy_url: str = "",
+    max_bytes: int = 256 * 1024 * 1024,
+    total_timeout_sec: float = 90.0,
+    stop_event: threading.Event | None = None,
 ) -> tuple[bool, str, str]:
     """Stream, verify header/SHA-256/integrity, and save cloud `polyweather.db`."""
     norm_repo = parse_github_repo(repo)
     if not norm_repo:
         return False, "GitHub 仓库格式无效（应为 owner/repo）", ""
+
+    if stop_event is not None and stop_event.is_set():
+        return False, "下载已取消", ""
 
     dst = Path(dest_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -101,15 +113,18 @@ def download_cloud_db(
     url = build_release_asset_url(norm_repo, "polyweather.db", tag=tag, cache_bust=True)
 
     def _cleanup() -> None:
-        for p in (tmp, dst):
-            if p.exists():
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
     try:
         hasher = hashlib.sha256()
+        total_bytes = 0
+        deadline = time.monotonic() + float(total_timeout_sec)
+        abort_msg = ""
+
         with _make_client(proxy_url=proxy_url, timeout=60.0) as client:
             with client.stream("GET", url) as resp:
                 if resp.status_code == 404:
@@ -117,9 +132,22 @@ def download_cloud_db(
                 resp.raise_for_status()
                 with tmp.open("wb") as fh:
                     for chunk in resp.iter_bytes(chunk_size=65536):
+                        if stop_event is not None and stop_event.is_set():
+                            abort_msg = "下载已取消"
+                            break
+                        if time.monotonic() > deadline:
+                            abort_msg = "下载云端账本超时，请检查网络或代理"
+                            break
                         if chunk:
+                            total_bytes += len(chunk)
+                            if total_bytes > max_bytes:
+                                abort_msg = f"云端账本超过大小限制 ({max_bytes} bytes)"
+                                break
                             fh.write(chunk)
                             hasher.update(chunk)
+        if abort_msg:
+            _cleanup()
+            return False, abort_msg, ""
         actual_sha = hasher.hexdigest().lower()
 
         if not tmp.exists() or tmp.stat().st_size < 100:
@@ -137,7 +165,7 @@ def download_cloud_db(
             _cleanup()
             return False, f"SHA-256 校验失败（期望 {exp_sha[:8]}，实际 {actual_sha[:8]}）", ""
 
-        ro_uri = f"file:{tmp.resolve().as_posix()}?mode=ro"
+        ro_uri = tmp.resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(ro_uri, uri=True, isolation_level=None)
         try:
             chk = conn.execute("PRAGMA quick_check").fetchone()
@@ -167,6 +195,37 @@ def download_cloud_db(
         return False, f"下载云端账本异常: {exc}", ""
 
 
+def _wait_backoff(seconds: float, stop_event: threading.Event | None) -> bool:
+    """Sleep up to `seconds` in small steps; return False if cancelled via stop_event."""
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return False
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return True
+        step = min(0.25, rem)
+        if stop_event is not None:
+            if stop_event.wait(step):
+                return False
+        else:
+            time.sleep(step)
+
+
+def _prune_stale_tmp_files(tmp_dir: Path, max_age_sec: float = 3600.0) -> None:
+    now_wall = time.time()
+    try:
+        entries = list(tmp_dir.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if entry.is_file() and (now_wall - entry.stat().st_mtime) > max_age_sec:
+                entry.unlink()
+        except OSError:
+            pass
+
+
 def sync_cloud_to_local_db(
     db: TerminalDB,
     prefs: LocalPrefs,
@@ -174,6 +233,11 @@ def sync_cloud_to_local_db(
     force: bool = False,
     prefs_path: Path | None = None,
     proxy_url: str | None = None,
+    persist_prefs: bool = True,
+    should_apply: Callable[[], bool] | None = None,
+    apply_fn: Callable[[Path], None] | None = None,
+    stop_event: threading.Event | None = None,
+    retries: int = 2,
 ) -> tuple[bool, bool, str, dict[str, Any] | None]:
     """Check cloud status and hot-reload the local DB if a newer snapshot exists.
 
@@ -190,6 +254,9 @@ def sync_cloud_to_local_db(
         return False, False, err, None
 
     remote_sha = str(status.get("db_sha256") or "").strip().lower()
+    if not _SHA256_RE.fullmatch(remote_sha):
+        return False, False, "cloud_status.json 缺少有效的 SHA-256", status
+
     remote_ts = str(status.get("updated_at") or "").strip()
     now_iso = utc_now_iso()
 
@@ -199,37 +266,79 @@ def sync_cloud_to_local_db(
         else:
             save_local_prefs(prefs)
 
-    if not force and remote_sha and remote_sha == str(prefs.last_synced_sha256 or "").strip().lower():
+    if not force and remote_sha == str(prefs.last_synced_sha256 or "").strip().lower():
         prefs.last_synced_at = now_iso
         prefs.last_cloud_run_at = remote_ts
-        _persist_prefs()
         return True, False, "云端账本已是最新", status
 
     tmp_dir = db.db_path.parent / "cloud_tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    tmp_db = tmp_dir / f"sync_{int(time.time() * 1000)}.db"
-    try:
-        ok, dl_err, actual_sha = download_cloud_db(
-            repo,
-            tmp_db,
-            expected_sha256=remote_sha,
-            tag=tag,
-            proxy_url=eff_proxy,
-        )
-        if not ok:
-            return False, False, dl_err, status
+    _prune_stale_tmp_files(tmp_dir, max_age_sec=3600.0)
 
-        db.replace_from_snapshot(tmp_db)
+    tmp_db = tmp_dir / f"sync_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.db"
+    max_attempts = 1 + max(0, int(retries))
+    try:
+        actual_sha = ""
+        for attempt in range(max_attempts):
+            if attempt > 0:
+                if not _wait_backoff(2.0, stop_event):
+                    return False, False, "已取消同步", status
+                refetched, refetch_err = fetch_cloud_status(repo, tag=tag, proxy_url=eff_proxy)
+                if refetched is None:
+                    return False, False, refetch_err, status
+                status = refetched
+                remote_sha = str(status.get("db_sha256") or "").strip().lower()
+                if not _SHA256_RE.fullmatch(remote_sha):
+                    return False, False, "cloud_status.json 缺少有效的 SHA-256", status
+                remote_ts = str(status.get("updated_at") or "").strip()
+                if not force and remote_sha == str(prefs.last_synced_sha256 or "").strip().lower():
+                    prefs.last_synced_at = utc_now_iso()
+                    prefs.last_cloud_run_at = remote_ts
+                    return True, False, "云端账本已是最新", status
+
+            dl_kwargs: dict[str, Any] = {
+                "expected_sha256": remote_sha,
+                "tag": tag,
+                "proxy_url": eff_proxy,
+            }
+            if stop_event is not None:
+                dl_kwargs["stop_event"] = stop_event
+
+            ok, dl_err, actual_sha = download_cloud_db(repo, tmp_db, **dl_kwargs)
+            if ok:
+                break
+            if tmp_db.exists():
+                try:
+                    tmp_db.unlink()
+                except OSError:
+                    pass
+            is_retryable = ("404" in dl_err) or ("尚未发布" in dl_err) or ("SHA-256" in dl_err)
+            if not is_retryable or attempt + 1 >= max_attempts:
+                return False, False, dl_err, status
+
+        if stop_event is not None and stop_event.is_set():
+            return False, False, "已取消同步", status
+
+        if should_apply is not None and not should_apply():
+            return True, False, "已取消同步（模式已切换）", status
+
+        if apply_fn is not None:
+            apply_fn(tmp_db)
+        else:
+            db.replace_from_snapshot(tmp_db)
+
         prefs.last_synced_sha256 = actual_sha or remote_sha
-        prefs.last_synced_at = now_iso
+        prefs.last_synced_at = utc_now_iso()
         prefs.last_cloud_run_at = remote_ts
-        _persist_prefs()
+        if persist_prefs:
+            _persist_prefs()
         return True, True, "已同步云端最新账本", status
     except Exception as exc:
         return False, False, f"本地账本热更新失败: {exc}", status
     finally:
-        if tmp_db.exists():
-            try:
-                tmp_db.unlink()
-            except OSError:
-                pass
+        for p in (tmp_db, tmp_db.with_name(tmp_db.name + ".part")):
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass

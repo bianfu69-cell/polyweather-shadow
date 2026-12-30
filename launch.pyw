@@ -231,12 +231,15 @@ def main() -> int:
     window_ref: list[object] = []
 
     def _on_ipc_conn() -> None:
+        payloads: list[bytes] = []
         while ipc_server.hasPendingConnections():
             conn = ipc_server.nextPendingConnection()
             if conn is None:
                 continue
             try:
-                conn.readAll()
+                if conn.bytesAvailable() == 0:
+                    conn.waitForReadyRead(100)
+                payloads.append(conn.readAll().data())
                 conn.disconnectFromServer()
             finally:
                 conn.deleteLater()
@@ -244,6 +247,9 @@ def main() -> int:
             return
         win = window_ref[0]
         if getattr(win, "_quitting", False):
+            return
+        if b"SYNC_CLOUD" in b"".join(payloads):
+            win.orchestrator.sync_from_cloud_now(force=True)
             return
         if win.isMinimized():
             win.setWindowState(win.windowState() & ~Qt.WindowState.WindowMinimized)

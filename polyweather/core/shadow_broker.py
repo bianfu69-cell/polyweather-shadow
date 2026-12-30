@@ -7,7 +7,8 @@ import threading
 import time
 import unicodedata
 import uuid
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 from polyweather.config import (
     ENGINE_MERGE_SANDBOX,
@@ -101,6 +102,7 @@ class ShadowBroker:
         self.db = db
         self.cfg = cfg
         self._lock = threading.RLock()
+        self._read_only: bool = False
         self._latest_books: dict[str, OrderBookSnapshot] = {}
         self._active_order_tokens: set[str] = set()
         self._one_legged_pos_ids: set[str] = set()
@@ -150,6 +152,27 @@ class ShadowBroker:
                 cfg.clamp_bounds()
                 self.cfg = cfg
             self._rebuild_active_caches_locked()
+
+    def set_read_only(self, read_only: bool) -> None:
+        """Enable or disable read-only mode (prevents summary/getter DB writes)."""
+        with self._lock:
+            self._read_only = bool(read_only)
+
+    def replace_db_from_snapshot(
+        self,
+        src_path: Path | str,
+        cfg_overlay: Callable[[RiskConfig], None] | None = None,
+    ) -> RiskConfig:
+        """Hot-replace the underlying SQLite DB from a snapshot under broker._lock -> db._lock."""
+        with self._lock:
+            self.db.replace_from_snapshot(src_path)
+            new_cfg = self.db.load_risk_config()
+            if cfg_overlay is not None:
+                cfg_overlay(new_cfg)
+            new_cfg.clamp_bounds()
+            self.cfg = new_cfg
+            self._rebuild_active_caches_locked()
+            return new_cfg
 
     def update_book_cache_only(self, book: OrderBookSnapshot) -> None:
         """Update cached book snapshot for live mark-to-market without touching SQLite."""
@@ -214,7 +237,7 @@ class ShadowBroker:
         with self._lock, self.db.transaction():
             self.cfg.kill_switch_tripped = True
             self.cfg.kill_switch_reason = reason
-            self.db.save_risk_config(self.cfg)
+            self.db.save_kill_switch_state(True, reason)
             open_orders = self.db.get_orders(statuses=("OPEN_ORDER",), limit=2000)
             cancelled_cnt = 0
             for o in open_orders:
@@ -233,7 +256,7 @@ class ShadowBroker:
         with self._lock, self.db.transaction():
             self.cfg.kill_switch_tripped = False
             self.cfg.kill_switch_reason = ""
-            self.db.save_risk_config(self.cfg)
+            self.db.save_kill_switch_state(False, "")
             summary = self._get_account_summary_locked(include_bss=False)
             cur_equity = float(summary["equity_usd"])
             # Re-anchor daily loss CB baseline to current live equity so manual unlock
@@ -271,15 +294,16 @@ class ShadowBroker:
                 self.db.reset_shadow_account(bankroll, self.cfg.sandbox_bankroll_usd)
                 self._rebuild_active_caches_locked()
 
-    def reconcile_on_startup(self) -> list[str]:
+    def reconcile_on_startup(self, *, expire_orders: bool = True) -> list[str]:
         anomalies: list[str] = []
         with self._lock, self.db.transaction():
-            now_dt = dt.datetime.now(dt.timezone.utc)
-            open_orders = self.db.get_orders(statuses=("OPEN_ORDER",), limit=2000)
-            for o in open_orders:
-                exp = _parse_iso(o.get("expires_at", ""))
-                if exp is None or now_dt >= exp:
-                    self._cancel_order_locked(o, "启动对账清理过期挂单", action="EXPIRE")
+            if expire_orders:
+                now_dt = dt.datetime.now(dt.timezone.utc)
+                open_orders = self.db.get_orders(statuses=("OPEN_ORDER",), limit=2000)
+                for o in open_orders:
+                    exp = _parse_iso(o.get("expires_at", ""))
+                    if exp is None or now_dt >= exp:
+                        self._cancel_order_locked(o, "启动对账清理过期挂单", action="EXPIRE")
 
             # Check Engine 3 orphan legs without open sibling orders
             active_e3 = [
@@ -953,14 +977,9 @@ class ShadowBroker:
         entry_spread = float(order.get("entry_spread") or 0.0)
 
         with self.db.transaction():
-            self.db.update_order(
-                order["order_id"],
-                status="FILLED",
-                fill_price=fill_px,
-                fill_fee_usd=0.0,
-                reserved_usd=0.0,
-                queue_ahead_shares=0.0,
-            )
+            filled = self.db.fill_order_if_open(order["order_id"], fill_px, 0.0)
+            if filled is None:
+                return ""
             self.db.insert_position(
                 {
                     "pos_id": pos_id,
@@ -1347,7 +1366,7 @@ class ShadowBroker:
                 if replay_mode:
                     assert trade_dt is not None
                     created_dt = _parse_iso(o.get("created_at", ""))
-                    if created_dt is not None and trade_dt < created_dt:
+                    if created_dt is not None and trade_dt <= created_dt:
                         continue
                     if exp is None or trade_dt >= exp:
                         continue
@@ -1674,112 +1693,129 @@ class ShadowBroker:
     # Account Summary, Equity Curve & Graduation Gate
     # ------------------------------------------------------------------
     def _get_account_summary_locked(self, include_bss: bool = True) -> dict[str, Any]:
-        # Main shadow ledger (strictly excludes isolated Engine 3 MERGE_SANDBOX)
-        cash_usd = round(self.db.get_cash_usd(self.cfg.initial_bankroll_usd), 4)
-        init_bankroll = float(self.db.get_shadow_initial_bankroll(self.cfg.initial_bankroll_usd))
-        live_ord_sql = self.db.get_open_orders_summary_sql(exclude_engine=ENGINE_MERGE_SANDBOX)
-        reserved_usd = round(float(live_ord_sql.get("reserved_usd", 0.0)), 4)
-        open_orders_count = int(live_ord_sql.get("count", 0))
+        with self.db._lock:
+            # Main shadow ledger (strictly excludes isolated Engine 3 MERGE_SANDBOX)
+            cash_usd = round(
+                self.db.get_cash_usd(self.cfg.initial_bankroll_usd, read_only=self._read_only), 4
+            )
+            init_bankroll = float(
+                self.db.get_shadow_initial_bankroll(
+                    self.cfg.initial_bankroll_usd, read_only=self._read_only
+                )
+            )
+            live_ord_sql = self.db.get_open_orders_summary_sql(exclude_engine=ENGINE_MERGE_SANDBOX)
+            reserved_usd = round(float(live_ord_sql.get("reserved_usd", 0.0)), 4)
+            open_orders_count = int(live_ord_sql.get("count", 0))
 
-        live_pos_sql = self.db.get_positions_summary_sql(exclude_engine=ENGINE_MERGE_SANDBOX)
-        all_pos_sql = self.db.get_positions_summary_sql()
+            live_pos_sql = self.db.get_positions_summary_sql(exclude_engine=ENGINE_MERGE_SANDBOX)
+            all_pos_sql = self.db.get_positions_summary_sql()
 
-        open_pos_all = self.db.get_positions(statuses=("OPEN", "ONE_LEGGED_EXPOSED"), limit=1000)
-        main_open_pos = [p for p in open_pos_all if p["engine"] != ENGINE_MERGE_SANDBOX]
-        sb_open_pos = [p for p in open_pos_all if p["engine"] == ENGINE_MERGE_SANDBOX]
+            open_pos_all = self.db.get_positions(statuses=("OPEN", "ONE_LEGGED_EXPOSED"), limit=1000)
+            main_open_pos = [p for p in open_pos_all if p["engine"] != ENGINE_MERGE_SANDBOX]
+            sb_open_pos = [p for p in open_pos_all if p["engine"] == ENGINE_MERGE_SANDBOX]
 
-        def _mtm_px(pos: dict[str, Any]) -> float:
-            bk = self._latest_books.get(pos["token_id"])
-            if bk is not None and bk.best_bid is not None:
-                return float(bk.best_bid)
-            return float(pos["current_price"])
+            def _mtm_px(pos: dict[str, Any]) -> float:
+                bk = self._latest_books.get(pos["token_id"])
+                if bk is not None and bk.best_bid is not None:
+                    return float(bk.best_bid)
+                return float(pos["current_price"])
 
-        pos_value_usd = round(sum(float(p["shares"]) * _mtm_px(p) for p in main_open_pos), 4)
-        pos_cost_open = sum(float(p["cost_usd"]) for p in main_open_pos)
-        unrealized_pnl_usd = round(pos_value_usd - pos_cost_open, 4)
-        realized_pnl_usd = round(float(live_pos_sql.get("realized_pnl_usd", 0.0)), 4)
+            pos_value_usd = round(sum(float(p["shares"]) * _mtm_px(p) for p in main_open_pos), 4)
+            pos_cost_open = sum(float(p["cost_usd"]) for p in main_open_pos)
+            unrealized_pnl_usd = round(pos_value_usd - pos_cost_open, 4)
+            realized_pnl_usd = round(float(live_pos_sql.get("realized_pnl_usd", 0.0)), 4)
 
-        equity_usd = round(cash_usd + reserved_usd + pos_value_usd, 4)
-        total_pnl_usd = round(equity_usd - init_bankroll, 4)
-        daily_start = self.db.get_daily_start_equity(equity_usd)
-        daily_pnl_usd = round(equity_usd - daily_start, 4)
+            equity_usd = round(cash_usd + reserved_usd + pos_value_usd, 4)
+            total_pnl_usd = round(equity_usd - init_bankroll, 4)
+            daily_start = self.db.get_daily_start_equity(equity_usd, read_only=self._read_only)
+            daily_pnl_usd = round(equity_usd - daily_start, 4)
 
-        peak = self.db.get_peak_equity(init_bankroll)
-        if equity_usd > peak:
-            peak = equity_usd
-            self.db.set_peak_equity(peak)
-        drawdown_pct = round(max(0.0, (peak - equity_usd) / peak * 100.0), 2) if peak > 0 else 0.0
+            peak = self.db.get_peak_equity(init_bankroll, read_only=self._read_only)
+            if equity_usd > peak:
+                peak = equity_usd
+                if not self._read_only:
+                    self.db.set_peak_equity(peak)
+            drawdown_pct = round(max(0.0, (peak - equity_usd) / peak * 100.0), 2) if peak > 0 else 0.0
 
-        stored_max_dd = float(self.db.get_max_drawdown_pct(0.0))
-        hist_dd = float(self.db.get_max_historical_drawdown() or 0.0)
-        all_time_max_dd = round(max(stored_max_dd, hist_dd, drawdown_pct), 2)
-        if all_time_max_dd > stored_max_dd + 1e-6:
-            self.db.set_max_drawdown_pct(all_time_max_dd)
+            stored_max_dd = float(self.db.get_max_drawdown_pct(0.0, read_only=self._read_only))
+            hist_dd = float(self.db.get_max_historical_drawdown() or 0.0)
+            all_time_max_dd = round(max(stored_max_dd, hist_dd, drawdown_pct), 2)
+            if (not self._read_only) and all_time_max_dd > stored_max_dd + 1e-6:
+                self.db.set_max_drawdown_pct(all_time_max_dd)
 
-        win_count = int(live_pos_sql.get("won_count", 0))
-        loss_count = int(live_pos_sql.get("lost_count", 0))
-        settled_count = win_count + loss_count
-        merge_count = int(all_pos_sql.get("merge_pairs", 0))
-        one_legged_count = int(all_pos_sql.get("one_legged_count", 0))
+            win_count = int(live_pos_sql.get("won_count", 0))
+            loss_count = int(live_pos_sql.get("lost_count", 0))
+            settled_count = win_count + loss_count
+            merge_count = int(all_pos_sql.get("merge_pairs", 0))
+            one_legged_count = int(all_pos_sql.get("one_legged_count", 0))
 
-        # Per-engine stats from SQL aggregate (zero truncation)
-        by_eng = all_pos_sql.get("by_engine") or {}
-        engine_stats: dict[str, dict[str, Any]] = {}
-        for eng in (ENGINE_METAR_ARB, ENGINE_WEATHER_MAKER, ENGINE_MERGE_SANDBOX):
-            er = by_eng.get(eng) or {}
-            engine_stats[eng] = {
-                "trades": int(er.get("trades", 0)),
-                "wins": int(er.get("won_count", 0)),
-                "losses": int(er.get("lost_count", 0)),
-                "merges": int(er.get("merge_pairs", 0)),
-                "one_legged": int(er.get("one_legged_count", 0)),
-                "pnl_usd": round(float(er.get("realized_pnl_usd", 0.0)), 4),
-                "fees_usd": round(float(er.get("fees_usd", 0.0)), 4),
+            # Per-engine stats from SQL aggregate (zero truncation)
+            by_eng = all_pos_sql.get("by_engine") or {}
+            engine_stats: dict[str, dict[str, Any]] = {}
+            for eng in (ENGINE_METAR_ARB, ENGINE_WEATHER_MAKER, ENGINE_MERGE_SANDBOX):
+                er = by_eng.get(eng) or {}
+                engine_stats[eng] = {
+                    "trades": int(er.get("trades", 0)),
+                    "wins": int(er.get("won_count", 0)),
+                    "losses": int(er.get("lost_count", 0)),
+                    "merges": int(er.get("merge_pairs", 0)),
+                    "one_legged": int(er.get("one_legged_count", 0)),
+                    "pnl_usd": round(float(er.get("realized_pnl_usd", 0.0)), 4),
+                    "fees_usd": round(float(er.get("fees_usd", 0.0)), 4),
+                }
+
+            # Isolated Engine 3 Sandbox ledger metrics
+            sb_cash_usd = round(
+                self.db.get_sandbox_cash_usd(
+                    self.cfg.sandbox_bankroll_usd, read_only=self._read_only
+                ),
+                4,
+            )
+            sb_init = float(
+                self.db.get_sandbox_initial_bankroll(
+                    self.cfg.sandbox_bankroll_usd, read_only=self._read_only
+                )
+            )
+            sb_ord_sql = self.db.get_open_orders_summary_sql(only_engine=ENGINE_MERGE_SANDBOX)
+            sb_reserved = round(float(sb_ord_sql.get("reserved_usd", 0.0)), 4)
+            sb_pos_val = round(sum(float(p["shares"]) * _mtm_px(p) for p in sb_open_pos), 4)
+            sb_equity_usd = round(sb_cash_usd + sb_reserved + sb_pos_val, 4)
+            sb_pnl_usd = round(sb_equity_usd - sb_init, 4)
+            sb_pairs, _ = self._sandbox_active_pairs_locked()
+
+            bss_pct: float | None = None
+            bss_samples = 0
+            if include_bss:
+                samples = self.db.get_bss_samples(engine=ENGINE_WEATHER_MAKER, settled_only=True)
+                bss_pct, bss_samples = compute_brier_skill_score(samples)
+
+            return {
+                "cash_usd": cash_usd,
+                "reserved_usd": reserved_usd,
+                "pos_value_usd": pos_value_usd,
+                "equity_usd": equity_usd,
+                "realized_pnl_usd": realized_pnl_usd,
+                "unrealized_pnl_usd": unrealized_pnl_usd,
+                "total_pnl_usd": total_pnl_usd,
+                "daily_pnl_usd": daily_pnl_usd,
+                "peak_equity_usd": round(peak, 4),
+                "drawdown_pct": drawdown_pct,
+                "max_drawdown_pct": all_time_max_dd,
+                "open_orders_count": open_orders_count,
+                "open_positions_count": len(main_open_pos),
+                "settled_count": settled_count,
+                "win_count": win_count,
+                "loss_count": loss_count,
+                "merge_count": merge_count,
+                "one_legged_count": one_legged_count,
+                "engine_stats": engine_stats,
+                "bss_pct": bss_pct,
+                "bss_samples": bss_samples,
+                "sandbox_cash_usd": sb_cash_usd,
+                "sandbox_equity_usd": sb_equity_usd,
+                "sandbox_pnl_usd": sb_pnl_usd,
+                "sandbox_open_pairs": len(sb_pairs),
             }
-
-        # Isolated Engine 3 Sandbox ledger metrics
-        sb_cash_usd = round(self.db.get_sandbox_cash_usd(self.cfg.sandbox_bankroll_usd), 4)
-        sb_init = float(self.db.get_sandbox_initial_bankroll(self.cfg.sandbox_bankroll_usd))
-        sb_ord_sql = self.db.get_open_orders_summary_sql(only_engine=ENGINE_MERGE_SANDBOX)
-        sb_reserved = round(float(sb_ord_sql.get("reserved_usd", 0.0)), 4)
-        sb_pos_val = round(sum(float(p["shares"]) * _mtm_px(p) for p in sb_open_pos), 4)
-        sb_equity_usd = round(sb_cash_usd + sb_reserved + sb_pos_val, 4)
-        sb_pnl_usd = round(sb_equity_usd - sb_init, 4)
-        sb_pairs, _ = self._sandbox_active_pairs_locked()
-
-        bss_pct: float | None = None
-        bss_samples = 0
-        if include_bss:
-            samples = self.db.get_bss_samples(engine=ENGINE_WEATHER_MAKER, settled_only=True)
-            bss_pct, bss_samples = compute_brier_skill_score(samples)
-
-        return {
-            "cash_usd": cash_usd,
-            "reserved_usd": reserved_usd,
-            "pos_value_usd": pos_value_usd,
-            "equity_usd": equity_usd,
-            "realized_pnl_usd": realized_pnl_usd,
-            "unrealized_pnl_usd": unrealized_pnl_usd,
-            "total_pnl_usd": total_pnl_usd,
-            "daily_pnl_usd": daily_pnl_usd,
-            "peak_equity_usd": round(peak, 4),
-            "drawdown_pct": drawdown_pct,
-            "max_drawdown_pct": all_time_max_dd,
-            "open_orders_count": open_orders_count,
-            "open_positions_count": len(main_open_pos),
-            "settled_count": settled_count,
-            "win_count": win_count,
-            "loss_count": loss_count,
-            "merge_count": merge_count,
-            "one_legged_count": one_legged_count,
-            "engine_stats": engine_stats,
-            "bss_pct": bss_pct,
-            "bss_samples": bss_samples,
-            "sandbox_cash_usd": sb_cash_usd,
-            "sandbox_equity_usd": sb_equity_usd,
-            "sandbox_pnl_usd": sb_pnl_usd,
-            "sandbox_open_pairs": len(sb_pairs),
-        }
 
     def get_account_summary(self) -> dict[str, Any]:
         with self._lock:

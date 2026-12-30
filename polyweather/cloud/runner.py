@@ -24,6 +24,7 @@ from polyweather.data_feeds.clob_rest import (
 )
 from polyweather.data_feeds.gamma_client import fetch_active_weather_events, get_last_gamma_error
 from polyweather.data_feeds.metar_client import fetch_metar_batch, summarize_metar
+from polyweather.data_feeds.station_meta import is_us_icao
 from polyweather.data_feeds.weather_models import (
     compute_station_bias,
     fetch_nws_forecast,
@@ -43,16 +44,46 @@ except Exception:
     _BIAS_PARAMS = set()
 
 try:
-    _CAL_SIG = list(inspect.signature(calibrate_event_buckets).parameters.values())
-    _CAL_TAKES_BY_MODEL = (
-        len(_CAL_SIG) >= 2
-        and (
-            "by_model" in _CAL_SIG[1].name
-            or "dict" in str(_CAL_SIG[1].annotation).lower()
-        )
-    )
+    _NWS_PARAMS = set(inspect.signature(fetch_nws_forecast).parameters.keys())
 except Exception:
-    _CAL_TAKES_BY_MODEL = False
+    _NWS_PARAMS = set()
+
+
+def _parse_iso_ms(ts: str) -> int | None:
+    if not ts:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(str(ts).strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return max(0, int(parsed.timestamp() * 1000))
+    except ValueError:
+        return None
+
+
+def _apply_cloud_runtime_overrides(cfg: Any) -> None:
+    """Apply non-destructive runtime safety overrides for cloud cron shadow mode."""
+    cfg.trading_mode = "SHADOW"
+    cfg.engine3_sandbox_enabled = False
+    cfg.auto_shadow_execute = True
+    cfg.proxy_url = ""
+    cfg.e2_order_ttl_sec = max(int(cfg.e2_order_ttl_sec), 1800)
+    cfg.clamp_bounds()
+
+
+def _call_fetch_nws_forecast(ev: WeatherEventData, target_date: dt.date) -> tuple[float | None, str]:
+    kwargs: dict[str, Any] = {}
+    if "is_us" in _NWS_PARAMS:
+        kwargs["is_us"] = True
+    return fetch_nws_forecast(
+        ev.icao or "",
+        ev.lat,
+        ev.lon,
+        target_date,
+        ev.temp_mode,
+        ev.unit,
+        **kwargs,
+    )
 
 
 def _parse_date(date_str: str) -> dt.date | None:
@@ -133,23 +164,33 @@ def _unpack_ensemble(
     ens_json: dict[str, Any] | list[Any] | None,
     target_date: str,
     temp_mode: str,
-) -> tuple[Any, list[float], int]:
+) -> tuple[dict[str, list[float]], list[float], int]:
     if not ens_json:
-        return {} if _CAL_TAKES_BY_MODEL else [], [], 0
+        return {}, [], 0
     res = extract_ensemble_by_model(ens_json, target_date, temp_mode)
     if isinstance(res, dict):
-        healthy = sum(1 for v in res.values() if v)
-        flat = [float(x) for vals in res.values() for x in (vals or [])]
-        return (res if _CAL_TAKES_BY_MODEL else flat), flat, healthy
+        by_model = {
+            str(k): [float(x) for x in (vals or [])]
+            for k, vals in res.items()
+        }
+        healthy = sum(1 for vals in by_model.values() if vals)
+        flat = [x for vals in by_model.values() for x in vals]
+        return by_model, flat, healthy
     if isinstance(res, tuple) and len(res) >= 2:
         raw_m, healthy = res[0], int(res[1])
         if isinstance(raw_m, dict):
-            flat = [float(x) for vals in raw_m.values() for x in (vals or [])]
-            return (raw_m if _CAL_TAKES_BY_MODEL else flat), flat, healthy
+            by_model = {
+                str(k): [float(x) for x in (vals or [])]
+                for k, vals in raw_m.items()
+            }
+            flat = [x for vals in by_model.values() for x in vals]
+            return by_model, flat, healthy
         flat = [float(x) for x in (raw_m or [])]
-        return raw_m, flat, healthy
+        by_model = {"default": flat} if flat else {}
+        return by_model, flat, healthy
     flat = [float(x) for x in (res or [])]
-    return flat, flat, (1 if flat else 0)
+    by_model = {"default": flat} if flat else {}
+    return by_model, flat, (1 if flat else 0)
 
 
 def cancel_invalidated_e2_orders(
@@ -271,22 +312,35 @@ def _build_summary_markdown(status: dict[str, Any]) -> str:
     lines = [
         "# PolyWeather Cloud Shadow State (V2)",
         "",
-        f"- **Updated (UTC)**: `{status.get('updated_at', '')}`",
-        f"- **Run ID**: `{status.get('run_id', '')}`",
-        f"- **Mode**: `SHADOW` (Engine 3 disabled on cloud cron; zero secrets)",
-        f"- **DB SHA-256**: `{status.get('db_sha256', '')}` ({status.get('db_size_bytes', 0):,} bytes)",
-        "",
-        "## Account & Graduation Gate",
-        f"- **Equity**: `${float(s.get('equity_usd', 0.0)):.2f}` (Cash `${float(s.get('cash_usd', 0.0)):.2f}` | Reserved `${float(s.get('reserved_usd', 0.0)):.2f}` | Pos `${float(s.get('pos_value_usd', 0.0)):.2f}`)",
-        f"- **Realized PnL**: `${float(s.get('realized_pnl_usd', 0.0)):+.2f}` | **Unrealized PnL**: `${float(s.get('unrealized_pnl_usd', 0.0)):+.2f}` | **Daily PnL**: `${float(s.get('daily_pnl_usd', 0.0)):+.2f}`",
-        f"- **Max Drawdown**: `{float(g.get('max_drawdown_pct', 0.0)):.2f}%` (limit `{float(g.get('max_drawdown_limit_pct', 12.0)):.1f}%`)",
-        f"- **Settled Trades**: `{g.get('settled_count', 0)}/{g.get('settled_target', 30)}` | **Engine 2 BSS**: `{bss_txt}` (`n={g.get('engine2_bss_samples', 0)}/{g.get('engine2_bss_target', 30)}`)",
-        f"- **Gate Progress**: `{g.get('passed_count', 0)}/4`",
-        "",
-        "## Latest Cycle Stats",
-        f"- Active Events: `{st.get('events_calibrated', 0)}/{st.get('events_fetched', 0)}` | Books: `{st.get('books_fetched', 0)}` | METAR: `{st.get('metar_ok', 0)}/{st.get('metar_total', 0)}` | NWP: `{st.get('nwp_ok', 0)}/{st.get('events_calibrated', 0)}`",
-        f"- Replayed Trades: `{st.get('trades_replayed', 0)}` (fills: `{st.get('replay_fills', 0)}`) | Settled: `{st.get('settled_this_run', 0)}` | Cancelled E2: `{st.get('e2_cancelled', 0)}` | Signals: `{st.get('signals_total', 0)}` | Placed: `{st.get('orders_placed', 0)}`",
     ]
+    if status.get("kill_switch_tripped"):
+        reason = str(status.get("kill_switch_reason") or "Unknown reason")
+        lines.extend(
+            [
+                "> [!WARNING]",
+                f"> ⛔ **KILL SWITCH TRIPPED**: {reason} — Run GitHub Actions `PolyWeather Cloud Shadow (V2)` with `unlock_kill_switch=true` to re-anchor daily CB and resume trading.",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            f"- **Updated (UTC)**: `{status.get('updated_at', '')}`",
+            f"- **Run ID**: `{status.get('run_id', '')}`",
+            f"- **Mode**: `SHADOW` (Engine 3 disabled on cloud cron; zero secrets)",
+            f"- **DB SHA-256**: `{status.get('db_sha256', '')}` ({status.get('db_size_bytes', 0):,} bytes)",
+            "",
+            "## Account & Graduation Gate",
+            f"- **Equity**: `${float(s.get('equity_usd', 0.0)):.2f}` (Cash `${float(s.get('cash_usd', 0.0)):.2f}` | Reserved `${float(s.get('reserved_usd', 0.0)):.2f}` | Pos `${float(s.get('pos_value_usd', 0.0)):.2f}`)",
+            f"- **Realized PnL**: `${float(s.get('realized_pnl_usd', 0.0)):+.2f}` | **Unrealized PnL**: `${float(s.get('unrealized_pnl_usd', 0.0)):+.2f}` | **Daily PnL**: `${float(s.get('daily_pnl_usd', 0.0)):+.2f}`",
+            f"- **Max Drawdown**: `{float(g.get('max_drawdown_pct', 0.0)):.2f}%` (limit `{float(g.get('max_drawdown_limit_pct', 12.0)):.1f}%`)",
+            f"- **Settled Trades**: `{g.get('settled_count', 0)}/{g.get('settled_target', 30)}` | **Engine 2 BSS**: `{bss_txt}` (`n={g.get('engine2_bss_samples', 0)}/{g.get('engine2_bss_target', 30)}`)",
+            f"- **Gate Progress**: `{g.get('passed_count', 0)}/4`",
+            "",
+            "## Latest Cycle Stats",
+            f"- Active Events: `{st.get('events_calibrated', 0)}/{st.get('events_fetched', 0)}` | Books: `{st.get('books_fetched', 0)}` | METAR: `{st.get('metar_ok', 0)}/{st.get('metar_total', 0)}` | NWP: `{st.get('nwp_ok', 0)}/{st.get('events_calibrated', 0)}`",
+            f"- Replayed Trades: `{st.get('trades_replayed', 0)}` (fills: `{st.get('replay_fills', 0)}`) | Settled: `{st.get('settled_this_run', 0)}` | Cancelled E2: `{st.get('e2_cancelled', 0)}` | Signals: `{st.get('signals_total', 0)}` | Placed: `{st.get('orders_placed', 0)}`",
+        ]
+    )
     if st.get("warnings"):
         lines.append("")
         lines.append("## Warnings")
@@ -309,6 +363,7 @@ def run_cloud_cycle(
     run_id: str = "",
     top_n: int = 18,
     reset_fresh_bankroll: float | None = None,
+    unlock_kill_switch: bool = False,
 ) -> dict[str, Any]:
     """Run one complete headless V2 shadow cycle and export DB + status artifacts."""
     out_path = Path(out_dir)
@@ -335,20 +390,19 @@ def run_cloud_cycle(
     }
 
     try:
-        if reset_fresh_bankroll is not None:
-            db.reset_shadow_account(float(reset_fresh_bankroll))
-
         cfg = db.load_risk_config()
-        # Non-destructive runtime safety overrides for cloud cron shadow mode
-        cfg.trading_mode = "SHADOW"
-        cfg.engine3_sandbox_enabled = False
-        cfg.auto_shadow_execute = True
-        cfg.proxy_url = ""
-        cfg.e2_order_ttl_sec = max(int(cfg.e2_order_ttl_sec), 1800)
-        cfg.clamp_bounds()
+        _apply_cloud_runtime_overrides(cfg)
 
         broker = ShadowBroker(db, cfg)
-        anomalies = broker.reconcile_on_startup()
+        if reset_fresh_bankroll is not None:
+            broker.reset_shadow_account(float(reset_fresh_bankroll))
+            _apply_cloud_runtime_overrides(broker.cfg)
+            cfg = broker.cfg
+
+        if unlock_kill_switch and broker.cfg.kill_switch_tripped:
+            broker.reset_kill_switch()
+
+        anomalies = broker.reconcile_on_startup(expire_orders=False)
         if anomalies:
             stats["warnings"].extend(anomalies[:5])
 
@@ -356,15 +410,33 @@ def run_cloud_cycle(
         open_orders = db.get_orders(statuses=("OPEN_ORDER",), limit=2000)
         open_cids = sorted({str(o.get("condition_id") or "").strip() for o in open_orders if o.get("condition_id")})
         if open_cids:
+            created_ms_vals = [
+                ms
+                for o in open_orders
+                if (ms := _parse_iso_ms(str(o.get("created_at") or ""))) is not None and ms > 0
+            ]
+            earliest_open_ms = min(created_ms_vals) if created_ms_vals else 0
+
             fetched_trades: list[dict[str, Any]] = []
             with ThreadPoolExecutor(max_workers=min(6, len(open_cids))) as pool:
-                futs = {pool.submit(fetch_market_trades_v2, cid, 200): cid for cid in open_cids}
+                futs = {
+                    pool.submit(
+                        fetch_market_trades_v2,
+                        cid,
+                        limit=500,
+                        max_pages=3,
+                        since_ms=earliest_open_ms,
+                        raise_on_error=True,
+                    ): cid
+                    for cid in open_cids
+                }
                 for fut in as_completed(futs):
+                    cid = futs[fut]
                     try:
                         rows = fut.result() or []
                         fetched_trades.extend(rows)
                     except Exception as exc:
-                        stats["warnings"].append(f"trades fetch err: {exc}")
+                        stats["warnings"].append(f"trades fetch err ({cid[:10]}): {exc}")
 
             stats["trades_fetched"] = len(fetched_trades)
             if fetched_trades:
@@ -414,20 +486,33 @@ def run_cloud_cycle(
                     if ok:
                         stats["settled_this_run"] += 1
 
-        # 3) Fetch active weather events, orderbooks, METAR, Ensemble/Hourly & NWS
-        events = fetch_active_weather_events(limit=50, pages=2)
+        # 3) Fetch active weather events, METAR, Ensemble/Hourly & NWS, then orderbooks last
+        gamma_err = False
+        try:
+            events = fetch_active_weather_events(limit=50, pages=2)
+        except Exception as exc:
+            events = []
+            gamma_err = True
+            stats["warnings"].append(f"Gamma err: {exc}")
+
         stats["events_fetched"] = len(events)
         primary_events: list[WeatherEventData] = []
-        rest_books: dict[str, Any] = {}
+        primary_tokens: list[str] = []
+        metar_map: dict[str, Any] = {}
+        ens_map: dict[Any, Any] = {}
+        hourly_map: dict[Any, Any] = {}
+        nws_map: dict[str, tuple[float | None, str]] = {}
+        unique_icaos: list[str] = []
+        fetch_window_start_utc = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=48)
 
         if not events:
-            gerr = get_last_gamma_error() or "未获取到活跃气象事件"
-            stats["warnings"].append(f"Gamma degraded: {gerr}")
+            if not gamma_err:
+                gerr = get_last_gamma_error() or "未获取到活跃气象事件"
+                stats["warnings"].append(f"Gamma degraded: {gerr}")
         else:
             events.sort(key=lambda e: float(e.volume_24h or 0.0), reverse=True)
             primary_events = events[: max(1, int(top_n))]
 
-            primary_tokens: list[str] = []
             for ev in primary_events:
                 for b in ev.buckets:
                     if b.yes_token_id:
@@ -435,26 +520,11 @@ def run_cloud_cycle(
                     if b.no_token_id:
                         primary_tokens.append(b.no_token_id)
 
-            exposure_tokens: list[str] = []
-            for o in db.get_orders(statuses=("OPEN_ORDER",), limit=1000):
-                if o.get("token_id"):
-                    exposure_tokens.append(str(o["token_id"]))
-                if o.get("complement_token_id"):
-                    exposure_tokens.append(str(o["complement_token_id"]))
-            for p in db.get_positions(statuses=("OPEN", "ONE_LEGGED_EXPOSED"), limit=1000):
-                if p.get("token_id"):
-                    exposure_tokens.append(str(p["token_id"]))
-
-            sub_tokens = list(dict.fromkeys(primary_tokens + exposure_tokens))
-            rest_books = fetch_orderbooks_parallel(sub_tokens, max_workers=20)
-            stats["books_fetched"] = len(rest_books)
-
             unique_icaos = sorted({ev.icao.upper() for ev in primary_events if ev.icao})
             ens_coords = sorted({(round(ev.lat, 3), round(ev.lon, 3), ev.unit) for ev in primary_events})
             hourly_coords = sorted({(round(ev.lat, 3), round(ev.lon, 3), "C") for ev in primary_events})
             stats["metar_total"] = len(unique_icaos)
 
-            fetch_window_start_utc = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=48)
             with ThreadPoolExecutor(max_workers=4) as pool:
                 f_metar = pool.submit(fetch_metar_batch, unique_icaos, 48)
                 f_ens = pool.submit(fetch_open_meteo_ensemble_batch, ens_coords, 4)
@@ -475,25 +545,16 @@ def run_cloud_cycle(
                     hourly_map = {}
                     stats["warnings"].append(f"Hourly batch err: {exc}")
 
-            nws_targets = [ev for ev in primary_events if ev.icao and ev.icao.upper().startswith("K")]
-            nws_map: dict[str, tuple[float | None, str]] = {}
+            nws_targets = [
+                ev for ev in primary_events if ev.is_us_station or is_us_icao(ev.icao or "")
+            ]
             if nws_targets:
                 with ThreadPoolExecutor(max_workers=min(6, len(nws_targets))) as pool:
                     nf: dict[Any, str] = {}
                     for ev in nws_targets:
                         td = _parse_date(ev.target_date)
                         if td is not None:
-                            nf[
-                                pool.submit(
-                                    fetch_nws_forecast,
-                                    ev.icao or "",
-                                    ev.lat,
-                                    ev.lon,
-                                    td,
-                                    ev.temp_mode,
-                                    ev.unit,
-                                )
-                            ] = ev.event_id
+                            nf[pool.submit(_call_fetch_nws_forecast, ev, td)] = ev.event_id
                     for fut in as_completed(nf):
                         eid = nf[fut]
                         try:
@@ -501,6 +562,22 @@ def run_cloud_cycle(
                         except Exception:
                             nws_map[eid] = (None, "")
 
+        # Always collect open-order/position exposure tokens & fetch orderbooks AFTER weather feeds
+        exposure_tokens: list[str] = []
+        for o in db.get_orders(statuses=("OPEN_ORDER",), limit=1000):
+            if o.get("token_id"):
+                exposure_tokens.append(str(o["token_id"]))
+            if o.get("complement_token_id"):
+                exposure_tokens.append(str(o["complement_token_id"]))
+        for p in db.get_positions(statuses=("OPEN", "ONE_LEGGED_EXPOSED"), limit=1000):
+            if p.get("token_id"):
+                exposure_tokens.append(str(p["token_id"]))
+
+        sub_tokens = list(dict.fromkeys(primary_tokens + exposure_tokens))
+        rest_books = fetch_orderbooks_parallel(sub_tokens, max_workers=20) if sub_tokens else {}
+        stats["books_fetched"] = len(rest_books)
+
+        if primary_events:
             now_utc = dt.datetime.now(dt.timezone.utc)
             for ev in primary_events:
                 ck_ens = (round(ev.lat, 3), round(ev.lon, 3), ev.unit)
@@ -560,11 +637,11 @@ def run_cloud_cycle(
                 if ev.event_id in nws_map:
                     ev.nws_temp, ev.nws_desc = nws_map[ev.event_id]
 
-                cal_arg, flat_members, healthy_models = _unpack_ensemble(
+                by_model_dict, flat_members, healthy_models = _unpack_ensemble(
                     ens_json, ev.target_date, ev.temp_mode
                 )
                 ev.healthy_models = healthy_models
-                calibrate_event_buckets(ev, cal_arg, rest_books)
+                calibrate_event_buckets(ev, flat_members, rest_books, model_groups=by_model_dict)
                 ev.calibrated = bool(flat_members or ev.metar is not None or ev.buckets)
 
             stats["metar_ok"] = sum(1 for ic in unique_icaos if metar_map.get(ic) is not None)
@@ -614,6 +691,8 @@ def run_cloud_cycle(
             "updated_at": utc_now_iso(),
             "run_id": str(run_id or f"local-{int(dt.datetime.now(dt.timezone.utc).timestamp())}"),
             "mode": "SHADOW",
+            "kill_switch_tripped": bool(broker.cfg.kill_switch_tripped),
+            "kill_switch_reason": str(broker.cfg.kill_switch_reason or ""),
             "db_sha256": db_sha256,
             "db_size_bytes": db_size,
             "summary": summary,

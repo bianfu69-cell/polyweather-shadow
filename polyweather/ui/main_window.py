@@ -340,6 +340,7 @@ class MainWindow(QMainWindow):
             self._last_gate,
             orch.live_adapter,
         )
+        self.risk_vault.set_cloud_readonly_mode(self._is_cloud_ro())
         if hasattr(orch, "get_local_prefs") and hasattr(self.risk_vault, "load_cloud_state"):
             prefs = orch.get_local_prefs()
             self.risk_vault.load_cloud_state(prefs)
@@ -360,12 +361,16 @@ class MainWindow(QMainWindow):
     def _guard_cloud_readonly(self, action_name: str) -> bool:
         if not self._is_cloud_ro():
             return False
+        extra = (
+            "\n\n如需解除云端急停，请前往 GitHub 仓库 Actions -> PolyWeather Cloud Shadow -> Run workflow 勾选 unlock_kill_switch。"
+            if "急停" in action_name
+            else "\n\n如需改由本地直接操作，请前往【风控与保险箱】关闭云端同步开关。"
+        )
         QMessageBox.information(
             self,
             "云端统一账本只读保护",
             f"当前已启用 GitHub 云端统一账本模式，由云端唯一负责写账本以防止双写冲突。\n"
-            f"本地暂不执行「{action_name}」。\n\n"
-            "如需改由本地直接操作，请前往【风控与保险箱】关闭云端同步开关。",
+            f"本地暂不执行「{action_name}」。{extra}",
         )
         return True
 
@@ -375,9 +380,25 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("正在手动同步 GitHub 云端统一账本…", 5000)
         else:
             self.switch_view(4)
-            self.statusBar().showMessage("请在【风控与保险箱】左下角绑定 GitHub 云端统一账本。", 6000)
+            self.statusBar().showMessage("请在【风控与保险箱】右下角绑定 GitHub 云端统一账本。", 6000)
 
     def _on_cloud_sync_saved(self, enabled: bool, repo: str) -> None:
+        if enabled and not self._is_cloud_ro():
+            ans = QMessageBox.question(
+                self,
+                "确认启用云端统一账本",
+                "启用 GitHub 云端统一账本模式后，当前本地账本将自动备份至 data/backups/，"
+                "并从 GitHub Release 拉取最新云端账本。\n\n"
+                "同时本地将进入只读看盘模式，风控参数与策略开关由云端统一托管（仅保留本机代理/托盘/通知）。\n"
+                "确定要启用吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                if hasattr(self.orchestrator, "get_local_prefs"):
+                    self.risk_vault.load_cloud_state(self.orchestrator.get_local_prefs())
+                return
+
         ok, msg = self.orchestrator.set_cloud_sync_settings(enabled, repo)
         if not ok:
             QMessageBox.warning(self, "云端同步配置无效", msg)
@@ -385,17 +406,16 @@ class MainWindow(QMainWindow):
             return
         self.statusBar().showMessage(msg, 6000)
         self._update_mode_indicators()
+        self.risk_vault.set_cloud_readonly_mode(self._is_cloud_ro())
         if hasattr(self.orchestrator, "get_local_prefs"):
             self.risk_vault.load_cloud_state(self.orchestrator.get_local_prefs(), msg)
-        active = self._is_cloud_ro()
-        self.top_bar.update_cloud_sync("SYNCING" if active else "OFF", msg, enabled=active)
 
     def _on_cloud_sync_now(self) -> None:
         if not self._is_cloud_ro():
             QMessageBox.information(
                 self,
                 "未启用云端同步",
-                "请先勾选【启用云端统一账本】并填入 GitHub 仓库后点击【保存同步设置】。",
+                "请先勾选【启用云端统一账本】并填入 GitHub 仓库后点击【保存设置】。",
             )
             return
         self.orchestrator.sync_from_cloud_now(force=True)
@@ -404,7 +424,17 @@ class MainWindow(QMainWindow):
         active = self._is_cloud_ro()
         self.top_bar.update_cloud_sync(state, detail, enabled=active)
         self.risk_vault.update_cloud_status(state, detail)
+        self.risk_vault.set_cloud_readonly_mode(active)
         self._update_mode_indicators()
+        if str(state or "").upper() == "OK" and self.stack.currentIndex() == 4:
+            self.risk_vault.load_state(
+                self.orchestrator.cfg,
+                self.orchestrator.vault,
+                self._last_gate,
+                self.orchestrator.live_adapter,
+            )
+            if hasattr(self.orchestrator, "get_local_prefs"):
+                self.risk_vault.load_cloud_state(self.orchestrator.get_local_prefs(), detail)
 
     def _update_mode_indicators(self) -> None:
         cfg = self.orchestrator.cfg
@@ -447,6 +477,7 @@ class MainWindow(QMainWindow):
                 self._last_gate,
                 self.orchestrator.live_adapter,
             )
+            self.risk_vault.set_cloud_readonly_mode(self._is_cloud_ro())
             if hasattr(self.orchestrator, "get_local_prefs") and hasattr(self.risk_vault, "load_cloud_state"):
                 self.risk_vault.load_cloud_state(self.orchestrator.get_local_prefs())
 
@@ -537,6 +568,8 @@ class MainWindow(QMainWindow):
         self._on_pause_toggled(not self._is_paused)
 
     def _on_reset_kill_switch(self) -> None:
+        if self._guard_cloud_readonly("解除急停"):
+            return
         self.orchestrator.reset_kill_switch()
         self._update_mode_indicators()
         self.top_bar.update_account(self._last_summary, self.orchestrator.cfg)
@@ -549,8 +582,9 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("全局急停锁已解除。", 5000)
 
     def _on_kill_switch_clicked(self) -> None:
-        if self._guard_cloud_readonly("触发/解除急停"):
-            return
+        if self.orchestrator.cfg.trading_mode != "LIVE":
+            if self._guard_cloud_readonly("触发/解除急停"):
+                return
         if self.orchestrator.cfg.kill_switch_tripped:
             ans = QMessageBox.question(
                 self,
@@ -608,6 +642,8 @@ class MainWindow(QMainWindow):
         self.orders_ledger.refresh_from_db(orch.db, orch.book_store)
 
     def _on_place_live_manual(self, signal_id: str) -> None:
+        if self._guard_cloud_readonly("实盘下单"):
+            return
         orch = self.orchestrator
         if orch.cfg.trading_mode != "LIVE":
             QMessageBox.information(

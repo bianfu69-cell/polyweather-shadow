@@ -14,8 +14,15 @@ data/vault.enc
 data/polyweather.db
 data/polyweather.db-wal
 data/polyweather.db-shm
+data/polyweather.lock
 data/local_prefs.json
 data/terminal.log*
 data/cloud_tmp/
+data/backups/
+data/ui_check.svg
+*.db
+*.db-wal
+*.db-shm
+*.lock
 *.log
 *.tmp

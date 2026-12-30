@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -23,7 +24,7 @@ def utc_now_iso() -> str:
 
 
 def local_today_str() -> str:
-    return dt.datetime.now().strftime("%Y-%m-%d")
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
 
 
 class TerminalDB:
@@ -73,7 +74,14 @@ class TerminalDB:
                 raise
             else:
                 if is_outer:
-                    self._conn.execute("COMMIT")
+                    try:
+                        self._conn.execute("COMMIT")
+                    except BaseException:
+                        try:
+                            self._conn.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                        raise
             finally:
                 self._tx_depth -= 1
 
@@ -342,7 +350,28 @@ class TerminalDB:
     def save_risk_config(self, cfg: RiskConfig) -> None:
         self.set_setting("risk_config", cfg.to_dict())
 
-    def _get_or_init_float_setting(self, key: str, default: float) -> float:
+    def save_kill_switch_state(self, tripped: bool, reason: str) -> None:
+        with self._tx():
+            if self._closed:
+                return
+            row = self._conn.execute(
+                "SELECT value FROM settings WHERE key = ?", ("risk_config",)
+            ).fetchone()
+            parsed: Any = None
+            if row is not None:
+                try:
+                    parsed = json.loads(row["value"])
+                except Exception:
+                    parsed = None
+            if not isinstance(parsed, dict):
+                parsed = RiskConfig().to_dict()
+            parsed["kill_switch_tripped"] = bool(tripped)
+            parsed["kill_switch_reason"] = str(reason or "")
+            self.set_setting("risk_config", parsed)
+
+    def _get_or_init_float_setting(
+        self, key: str, default: float, *, read_only: bool = False
+    ) -> float:
         with self._lock:
             if self._closed:
                 return float(default)
@@ -356,6 +385,8 @@ class TerminalDB:
                             return num
                 except (TypeError, ValueError, json.JSONDecodeError):
                     pass
+            if read_only:
+                return float(default)
             init_val = round(float(default), 4)
             with self._tx():
                 self._conn.execute(
@@ -375,38 +406,38 @@ class TerminalDB:
                 (key, json.dumps(round(float(value), 4))),
             )
 
-    def get_cash_usd(self, default: float = 100.0) -> float:
-        return self._get_or_init_float_setting("shadow_cash_usd", default)
+    def get_cash_usd(self, default: float = 100.0, *, read_only: bool = False) -> float:
+        return self._get_or_init_float_setting("shadow_cash_usd", default, read_only=read_only)
 
     def set_cash_usd(self, amount: float) -> None:
         self._set_float_setting("shadow_cash_usd", amount)
 
-    def get_shadow_initial_bankroll(self, default: float = 100.0) -> float:
-        return self._get_or_init_float_setting("shadow_initial_bankroll_usd", default)
+    def get_shadow_initial_bankroll(self, default: float = 100.0, *, read_only: bool = False) -> float:
+        return self._get_or_init_float_setting("shadow_initial_bankroll_usd", default, read_only=read_only)
 
     def set_shadow_initial_bankroll(self, val: float) -> None:
         self._set_float_setting("shadow_initial_bankroll_usd", val)
 
-    def get_peak_equity(self, default: float = 100.0) -> float:
-        return self._get_or_init_float_setting("shadow_peak_equity", default)
+    def get_peak_equity(self, default: float = 100.0, *, read_only: bool = False) -> float:
+        return self._get_or_init_float_setting("shadow_peak_equity", default, read_only=read_only)
 
     def set_peak_equity(self, amount: float) -> None:
         self._set_float_setting("shadow_peak_equity", amount)
 
-    def get_max_drawdown_pct(self, default: float = 0.0) -> float:
-        return self._get_or_init_float_setting("shadow_max_drawdown_pct", default)
+    def get_max_drawdown_pct(self, default: float = 0.0, *, read_only: bool = False) -> float:
+        return self._get_or_init_float_setting("shadow_max_drawdown_pct", default, read_only=read_only)
 
     def set_max_drawdown_pct(self, val: float) -> None:
         self._set_float_setting("shadow_max_drawdown_pct", val)
 
-    def get_sandbox_cash_usd(self, default: float = 100.0) -> float:
-        return self._get_or_init_float_setting("sandbox_cash_usd", default)
+    def get_sandbox_cash_usd(self, default: float = 100.0, *, read_only: bool = False) -> float:
+        return self._get_or_init_float_setting("sandbox_cash_usd", default, read_only=read_only)
 
     def set_sandbox_cash_usd(self, val: float) -> None:
         self._set_float_setting("sandbox_cash_usd", val)
 
-    def get_sandbox_initial_bankroll(self, default: float = 100.0) -> float:
-        return self._get_or_init_float_setting("sandbox_initial_bankroll_usd", default)
+    def get_sandbox_initial_bankroll(self, default: float = 100.0, *, read_only: bool = False) -> float:
+        return self._get_or_init_float_setting("sandbox_initial_bankroll_usd", default, read_only=read_only)
 
     def set_sandbox_initial_bankroll(self, val: float) -> None:
         self._set_float_setting("sandbox_initial_bankroll_usd", val)
@@ -423,7 +454,7 @@ class TerminalDB:
                 ("daily_start_equity", json.dumps(val)),
             )
 
-    def get_daily_start_equity(self, fallback: float) -> float:
+    def get_daily_start_equity(self, fallback: float, *, read_only: bool = False) -> float:
         with self._lock:
             if self._closed:
                 return float(fallback)
@@ -440,6 +471,8 @@ class TerminalDB:
                             return eq
                 except (TypeError, ValueError, json.JSONDecodeError):
                     pass
+            if read_only:
+                return float(fallback)
             with self._tx():
                 self._conn.execute(
                     "INSERT INTO settings(key, value) VALUES(?, ?) "
@@ -495,6 +528,26 @@ class TerminalDB:
             )
             if cur.rowcount == 1:
                 return dict(row)
+            return None
+
+    def fill_order_if_open(
+        self, order_id: str, fill_price: float, fill_fee_usd: float = 0.0
+    ) -> dict[str, Any] | None:
+        with self._tx():
+            if self._closed:
+                return None
+            cur = self._conn.execute(
+                "UPDATE orders "
+                "SET status='FILLED', fill_price=?, fill_fee_usd=?, reserved_usd=0.0, "
+                "queue_ahead_shares=0.0, updated_at=? "
+                "WHERE order_id=? AND status='OPEN_ORDER'",
+                (float(fill_price), float(fill_fee_usd), utc_now_iso(), order_id),
+            )
+            if cur.rowcount > 0:
+                row = self._conn.execute(
+                    "SELECT * FROM orders WHERE order_id=?", (order_id,)
+                ).fetchone()
+                return dict(row) if row else None
             return None
 
     def get_orders(self, statuses: tuple[str, ...] | None = None, limit: int = 200) -> list[dict[str, Any]]:
@@ -1081,6 +1134,8 @@ class TerminalDB:
         with self._lock:
             if self._closed:
                 raise RuntimeError("DB is closed")
+            if self._tx_depth > 0 or self._conn.in_transaction:
+                raise RuntimeError("Cannot snapshot/replace inside an active transaction")
             dst_conn = sqlite3.connect(str(tmp), isolation_level=None)
             try:
                 self._conn.backup(dst_conn)
@@ -1128,7 +1183,7 @@ class TerminalDB:
             "bss_samples",
             "bias_history",
         }
-        ro_uri = f"file:{src.as_posix()}?mode=ro"
+        ro_uri = src.as_uri() + "?mode=ro"
         val_conn = sqlite3.connect(ro_uri, uri=True, isolation_level=None)
         try:
             chk = val_conn.execute("PRAGMA quick_check").fetchone()
@@ -1149,16 +1204,31 @@ class TerminalDB:
         with self._lock:
             if self._closed:
                 raise RuntimeError("DB is closed")
+            if self._tx_depth > 0 or self._conn.in_transaction:
+                raise RuntimeError("Cannot snapshot/replace inside an active transaction")
+            deadline = time.monotonic() + 15.0
+
+            def _cb(_status: int, _remaining: int, _total: int) -> None:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Snapshot backup exceeded 15s deadline")
+
             src_conn = sqlite3.connect(ro_uri, uri=True, isolation_level=None)
             try:
-                src_conn.backup(self._conn)
+                src_conn.backup(self._conn, pages=100, sleep=0.05, progress=_cb)
             finally:
                 src_conn.close()
             try:
                 self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
             except sqlite3.Error:
                 pass
-            self._init_schema()
+            uv_row = self._conn.execute("PRAGMA user_version").fetchone()
+            uv = int(uv_row[0]) if uv_row else 0
+            rt_row = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='replayed_trades'"
+            ).fetchone()
+            if uv < 2 or rt_row is None:
+                self._init_schema()
+                self._conn.execute("PRAGMA user_version=2;")
 
     def checkpoint_wal(self, mode: str = "TRUNCATE") -> None:
         wal_mode = mode.upper() if mode.upper() in ("PASSIVE", "FULL", "RESTART", "TRUNCATE") else "PASSIVE"
@@ -1180,6 +1250,22 @@ class TerminalDB:
             self._conn.execute("DELETE FROM action_log")
             self._conn.execute("DELETE FROM equity_snapshots")
             self._conn.execute("DELETE FROM bss_samples")
+            self._conn.execute("DELETE FROM replayed_trades")
+
+            row = self._conn.execute(
+                "SELECT value FROM settings WHERE key = ?", ("risk_config",)
+            ).fetchone()
+            if row is not None:
+                try:
+                    parsed = json.loads(row["value"])
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    parsed["initial_bankroll_usd"] = init_cash
+                    parsed["sandbox_bankroll_usd"] = sbox_cash
+                    parsed["kill_switch_tripped"] = False
+                    parsed["kill_switch_reason"] = ""
+                    self.set_setting("risk_config", parsed)
 
             self.set_setting("shadow_cash_usd", init_cash)
             self.set_setting("shadow_initial_bankroll_usd", init_cash)

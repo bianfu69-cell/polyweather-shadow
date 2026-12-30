@@ -443,3 +443,242 @@ def test_orchestrator_cloud_sync_mode_suppresses_local_writes(tmp_path: Path) ->
         assert orch._cancel_invalidated_e2_orders([]) is None
     finally:
         db.close()
+
+
+def test_p0_cloud_reset_and_unlock_kill_switch_and_gamma_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_file = tmp_path / "ks.db"
+    out_dir = tmp_path / "out"
+    seed = TerminalDB(db_file)
+    seed.save_risk_config(RiskConfig(kill_switch_tripped=True, kill_switch_reason="daily CB"))
+    seed.mark_replayed_trades(["old-tx"])
+    seed.close()
+
+    # Gamma outage must NOT crash cycle & kill switch must show in cloud_status.json
+    def _boom_gamma(limit=50, pages=2):
+        raise RuntimeError("Gamma 502 Bad Gateway")
+
+    monkeypatch.setattr(cloud_runner, "fetch_active_weather_events", _boom_gamma)
+    monkeypatch.setattr(cloud_runner, "fetch_orderbooks_parallel", lambda toks, max_workers=20: {})
+
+    st1 = cloud_runner.run_cloud_cycle(db_file, out_dir, run_id="r1")
+    assert st1["kill_switch_tripped"] is True
+    assert "daily CB" in st1["kill_switch_reason"]
+    assert any("Gamma err" in w for w in st1["cycle_stats"]["warnings"])
+    assert "KILL SWITCH TRIPPED" in (out_dir / "CLOUD_SUMMARY.md").read_text(encoding="utf-8")
+
+    # Unlock flag clears kill switch without wiping history
+    st2 = cloud_runner.run_cloud_cycle(db_file, out_dir, run_id="r2", unlock_kill_switch=True)
+    assert st2["kill_switch_tripped"] is False
+    assert st2["kill_switch_reason"] == ""
+
+    # Re-trip and verify reset_fresh_bankroll clears BOTH kill_switch_tripped AND replayed_trades
+    d = TerminalDB(db_file)
+    d.save_kill_switch_state(True, "second CB")
+    d.close()
+    st3 = cloud_runner.run_cloud_cycle(db_file, out_dir, run_id="r3", reset_fresh_bankroll=100.0)
+    assert st3["kill_switch_tripped"] is False
+    d2 = TerminalDB(db_file)
+    try:
+        assert d2.get_replayed_trade_keys(["old-tx"]) == set()
+        assert d2.load_risk_config().kill_switch_tripped is False
+    finally:
+        d2.close()
+
+
+def test_p0_cloud_replays_overdue_order_before_expiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_file = tmp_path / "overdue.db"
+    out_dir = tmp_path / "out"
+    created = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)
+    expires = created + dt.timedelta(minutes=30)
+
+    db = TerminalDB(db_file)
+    db.insert_order(
+        {
+            "order_id": "O-EXP",
+            "created_at": created.isoformat(timespec="seconds"),
+            "updated_at": created.isoformat(timespec="seconds"),
+            "engine": ENGINE_WEATHER_MAKER,
+            "mode": "SHADOW",
+            "order_type": "MAKER",
+            "event_slug": "ev",
+            "event_title": "Ev",
+            "city": "Paris",
+            "condition_id": "0xoverdue",
+            "market_id": "m1",
+            "bucket_label": "10C",
+            "token_id": "Y-OV",
+            "side": "YES",
+            "limit_price": 0.40,
+            "shares": 10.0,
+            "queue_ahead_shares": 0.0,
+            "queue_initial_shares": 0.0,
+            "est_fee_usd": 0.0,
+            "reserved_usd": 4.0,
+            "status": "OPEN_ORDER",
+            "fill_price": None,
+            "fill_fee_usd": 0.0,
+            "pair_group_id": "",
+            "p_model": 0.55,
+            "p_market": 0.45,
+            "reason_cn": "test",
+            "ttl_sec": 1800,
+            "expires_at": expires.isoformat(timespec="seconds"),
+            "complement_token_id": "N-OV",
+            "tick_size": 0.01,
+            "entry_spread": 0.02,
+        }
+    )
+    db.set_cash_usd(96.0)
+    db.close()
+
+    in_window_ms = int((created + dt.timedelta(minutes=15)).timestamp() * 1000)
+    monkeypatch.setattr(
+        cloud_runner,
+        "fetch_market_trades_v2",
+        lambda cid, limit=500, max_pages=3, since_ms=0, raise_on_error=False: [
+            {
+                "tx_key": "tx-fill-1",
+                "token_id": "Y-OV",
+                "condition_id": cid,
+                "side": "SELL",
+                "price": 0.35,
+                "size": 20.0,
+                "timestamp_ms": in_window_ms,
+                "tx_hash": "0x1",
+            }
+        ],
+    )
+    monkeypatch.setattr(cloud_runner, "fetch_active_weather_events", lambda limit=50, pages=2: [])
+    monkeypatch.setattr(cloud_runner, "fetch_orderbooks_parallel", lambda toks, max_workers=20: {})
+
+    st = cloud_runner.run_cloud_cycle(db_file, out_dir, run_id="replay-first")
+    assert st["cycle_stats"]["replay_fills"] == 1
+    chk = TerminalDB(db_file)
+    try:
+        pos = chk.get_positions(statuses=("OPEN",), limit=10)
+        assert len(pos) == 1
+        assert pos[0]["token_id"] == "Y-OV"
+    finally:
+        chk.close()
+
+
+def test_p0_readonly_broker_utc_and_tx_depth_guard(tmp_path: Path) -> None:
+    db = TerminalDB(tmp_path / "ro.db")
+    try:
+        valid_snap = db.export_snapshot(tmp_path / "valid_snap.db")
+        # Active transaction must reject snapshot & replace
+        with db.transaction():
+            with pytest.raises(RuntimeError):
+                db.export_snapshot(tmp_path / "bad_exp.db")
+            with pytest.raises(RuntimeError):
+                db.replace_from_snapshot(valid_snap)
+
+        # Read-only broker must not mutate settings on get_account_summary()
+        broker = ShadowBroker(db, RiskConfig())
+        broker.set_read_only(True)
+        _ = broker.get_account_summary()
+        assert db.get_setting("shadow_cash_usd") is None
+        assert db.get_setting("daily_start_equity") is None
+        assert db.get_setting("shadow_peak_equity") is None
+    finally:
+        db.close()
+
+
+def test_p1_sync_client_sha_required_and_should_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local_db = TerminalDB(tmp_path / "local.db")
+    cloud_src = TerminalDB(tmp_path / "src.db")
+    try:
+        local_db.set_cash_usd(100.0)
+        cloud_src.set_cash_usd(55.0)
+        snap = cloud_src.export_snapshot(tmp_path / "snap.db")
+        snap_sha = _sha256(snap)
+
+        prefs = LocalPrefs(cloud_sync_enabled=True, cloud_sync_repo="bianfu69-cell/polyweather-shadow")
+
+        # Missing/invalid SHA must fail safely
+        monkeypatch.setattr(
+            sync_client,
+            "fetch_cloud_status",
+            lambda repo, tag="cloud-state", proxy_url="": ({"updated_at": "now", "db_sha256": "short"}, ""),
+        )
+        ok, changed, msg, _ = sync_client.sync_cloud_to_local_db(local_db, prefs, persist_prefs=False)
+        assert ok is False and changed is False and "SHA-256" in msg
+
+        # should_apply=False must NOT overwrite local DB
+        monkeypatch.setattr(
+            sync_client,
+            "fetch_cloud_status",
+            lambda repo, tag="cloud-state", proxy_url="": ({"updated_at": "now", "db_sha256": snap_sha}, ""),
+        )
+        monkeypatch.setattr(
+            sync_client,
+            "download_cloud_db",
+            lambda repo, dest, **kw: (dest.write_bytes(snap.read_bytes()) or True, "", snap_sha),
+        )
+        ok2, changed2, _, _ = sync_client.sync_cloud_to_local_db(
+            local_db, prefs, persist_prefs=False, should_apply=lambda: False
+        )
+        assert ok2 is True and changed2 is False
+        assert local_db.get_cash_usd() == pytest.approx(100.0)
+    finally:
+        local_db.close()
+        cloud_src.close()
+
+
+def test_p0_orchestrator_live_exclusion_proxy_clear_and_readonly_ui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from polyweather.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    db = TerminalDB(tmp_path / "ui_cloud.db")
+    # Seed legacy DB with non-empty proxy_url
+    db.save_risk_config(RiskConfig(proxy_url="http://127.0.0.1:9999"))
+    vault = LocalVault(tmp_path / "vault.enc")
+    prefs_path = tmp_path / "local_prefs.json"
+    save_local_prefs(
+        LocalPrefs(
+            cloud_sync_enabled=True,
+            cloud_sync_repo="bianfu69-cell/polyweather-shadow",
+            proxy_url="",  # explicitly cleared locally!
+        ),
+        prefs_path,
+    )
+    orch = TerminalOrchestrator(db, vault, local_prefs_path=prefs_path)
+    win = MainWindow(orchestrator=orch)
+    try:
+        # Cleared local proxy MUST NOT resurrect legacy DB proxy_url
+        assert orch.cfg.proxy_url == ""
+
+        # set_paused writes ZERO action_log rows in cloud sync mode
+        orch.set_paused(True)
+        assert db.get_action_log(limit=10) == []
+
+        # RiskVault locks risk spinboxes while keeping proxy editable
+        win.switch_view(4)
+        assert win.risk_vault._sp_bankroll.isEnabled() is False
+        assert win.risk_vault._btn_go_live.isEnabled() is False
+        assert win.risk_vault._ed_proxy.isEnabled() is True
+
+        # View 5 unlock MUST be blocked in cloud sync mode
+        info_calls: list[str] = []
+        monkeypatch.setattr(QMessageBox, "information", lambda *a, **kw: info_calls.append(str(a[2])) or QMessageBox.StandardButton.Ok)
+        win._on_reset_kill_switch()
+        assert info_calls and "unlock_kill_switch" in info_calls[0]
+
+        # Mutual exclusion: cannot enable cloud sync while LIVE
+        orch.set_cloud_sync_settings(False, "bianfu69-cell/polyweather-shadow")
+        orch.cfg.trading_mode = "LIVE"
+        ok, msg = orch.set_cloud_sync_settings(True, "bianfu69-cell/polyweather-shadow")
+        assert ok is False and "LIVE" in msg
+    finally:
+        win.quit_application()
+        app.processEvents()
+        db.close()

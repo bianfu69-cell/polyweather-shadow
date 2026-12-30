@@ -149,6 +149,7 @@ class TopBarWidget(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
         self._kill_tripped = False
+        self._kill_reason = ""
         self._trading_mode = "SHADOW"
         self._cloud_enabled = False
         self._cloud_state = "OFF"
@@ -301,7 +302,12 @@ class TopBarWidget(QWidget):
     def _apply_kill_button_style(self, tripped: bool) -> None:
         if tripped:
             self._btn_kill.setText("🔓 解除急停")
-            self._btn_kill.setToolTip("急停已激活：点击确认并解除全局急停锁")
+            if self._cloud_enabled:
+                self._btn_kill.setToolTip(
+                    "云端急停已激活：请前往 GitHub Actions -> PolyWeather Cloud Shadow -> Run workflow 勾选 unlock_kill_switch 解除"
+                )
+            else:
+                self._btn_kill.setToolTip("急停已激活：点击确认并解除全局急停锁")
             self._btn_kill.setStyleSheet(
                 f"QPushButton#killBtn {{ background-color: rgba(245, 158, 11, 0.24); color: #FCD34D; "
                 f"border: 1.5px solid {AMBER}; border-radius: 5px; font-weight: 700; padding: 4px 10px; }}"
@@ -317,9 +323,14 @@ class TopBarWidget(QWidget):
         self._apply_kill_button_style(tripped)
         if tripped:
             self._mode_badge.setText("⛔ 已急停")
-            self._mode_badge.setToolTip(
-                f"急停已触发：{reason or '请点击右上角【🔓 解除急停】或前往【风控与保险箱】解除'}"
-            )
+            if self._cloud_enabled:
+                self._mode_badge.setToolTip(
+                    "云端急停已激活：请前往 GitHub Actions -> PolyWeather Cloud Shadow -> Run workflow 勾选 unlock_kill_switch 解除"
+                )
+            else:
+                self._mode_badge.setToolTip(
+                    f"急停已触发：{reason or '请点击右上角【🔓 解除急停】或前往【风控与保险箱】解除'}"
+                )
             self._update_flash_style()
             if self.isVisible() and not self._flash_timer.isActive():
                 self._flash_timer.start()
@@ -387,8 +398,7 @@ class TopBarWidget(QWidget):
                 f"QPushButton:hover {{ background: rgba(0, 200, 150, 0.28); }}"
             )
             self._btn_cloud.setToolTip(f"云端统一账本已同步：{detail}\n点击立即拉取最新")
-        if not self._kill_tripped:
-            self._apply_mode_style(self._trading_mode, False)
+        self._apply_mode_style(self._trading_mode, self._kill_tripped, self._kill_reason)
 
     def _update_flash_style(self) -> None:
         if self._flash_phase:
@@ -432,6 +442,7 @@ class TopBarWidget(QWidget):
         self._kill_tripped = tripped
         mode = cfg.trading_mode if cfg is not None else "SHADOW"
         reason = cfg.kill_switch_reason if cfg is not None else ""
+        self._kill_reason = reason
         self._apply_mode_style(mode, tripped, reason)
 
         equity = float(summary.get("equity_usd", summary.get("equity", 0.0)) or 0.0)

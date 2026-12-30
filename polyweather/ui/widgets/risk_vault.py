@@ -68,6 +68,7 @@ class RiskVaultWidget(QWidget):
         self._gate: GateStatus | None = None
         self._live_adapter = None
         self._testing_auth = False
+        self._cloud_readonly = False
 
         self._auth_test_finished.connect(self._on_auth_test_done)
         self._build_ui()
@@ -108,6 +109,18 @@ class RiskVaultWidget(QWidget):
         l_sub.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; border: none;")
         ll.addWidget(l_title)
         ll.addWidget(l_sub)
+
+        self._cloud_ro_banner = QLabel(
+            "☁ 云端统一账本模式：风控参数、策略开关与实盘解锁已锁定（仅本机代理/托盘/通知生效）"
+        )
+        self._cloud_ro_banner.setWordWrap(True)
+        self._cloud_ro_banner.setStyleSheet(
+            f"color: {CYAN}; background: rgba(6,182,212,0.10); "
+            "border: 1px solid rgba(6,182,212,0.45); border-radius: 6px; "
+            "padding: 6px 10px; font-size: 11.5px; font-weight: 600;"
+        )
+        self._cloud_ro_banner.setVisible(False)
+        ll.addWidget(self._cloud_ro_banner)
 
         # Compact 2-column QGridLayout for the 10 numeric parameters
         grid = QGridLayout()
@@ -608,6 +621,39 @@ class RiskVaultWidget(QWidget):
         self._lbl_cloud_status.setText(f"状态：{icon} {detail}")
         self._lbl_cloud_status.setStyleSheet(f"color: {color}; font-size: 11px; border: none;")
 
+    def set_cloud_readonly_mode(self, cloud_active: bool) -> None:
+        ro = bool(cloud_active)
+        self._cloud_readonly = ro
+        self._cloud_ro_banner.setVisible(ro)
+
+        for w in (
+            self._sp_bankroll,
+            self._sp_min_usd,
+            self._sp_max_usd,
+            self._sp_city_cap,
+            self._sp_daily_cb,
+            self._sp_deployed_cap,
+            self._sp_open_orders,
+            self._sp_e1_edge,
+            self._sp_e2_yes_edge,
+            self._sp_e2_no_edge,
+            self._chk_e1,
+            self._chk_e2,
+            self._chk_e3,
+            self._chk_auto_shadow,
+            self._btn_reset_shadow,
+        ):
+            w.setEnabled(not ro)
+
+        is_live = self._cfg.trading_mode == "LIVE"
+        self._btn_go_live.setEnabled((not ro) and (not is_live))
+        self._btn_reset_kill.setEnabled((not ro) and bool(self._cfg.kill_switch_tripped))
+
+        self._ed_proxy.setEnabled(True)
+        self._chk_tray.setEnabled(True)
+        self._chk_notify.setEnabled(True)
+        self._btn_save_cfg.setEnabled(True)
+
     def _on_save_cloud_sync(self) -> None:
         self.cloud_sync_saved.emit(
             bool(self._chk_cloud_sync.isChecked()),
@@ -644,14 +690,14 @@ class RiskVaultWidget(QWidget):
                 f"color: {CYAN}; background: rgba(6,182,212,0.15); border: 1px solid {CYAN}; "
                 "border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
             )
-        self._btn_go_live.setEnabled(not is_live)
+        self._btn_go_live.setEnabled((not self._cloud_readonly) and (not is_live))
         self._btn_go_shadow.setEnabled(is_live)
 
         if self._cfg.kill_switch_tripped:
             rsn = self._cfg.kill_switch_reason or "手动急停"
             self._kill_status_lbl.setText(f"⛔ 急停已锁定：{rsn}")
             self._kill_status_lbl.setStyleSheet(f"color: {RED}; font-size: 11.5px; font-weight: 700; border: none;")
-            self._btn_reset_kill.setEnabled(True)
+            self._btn_reset_kill.setEnabled(not self._cloud_readonly)
         else:
             self._kill_status_lbl.setText("急停开关状态：正常（未触发）")
             self._kill_status_lbl.setStyleSheet(f"color: {GREEN}; font-size: 11.5px; font-weight: 600; border: none;")
@@ -738,7 +784,10 @@ class RiskVaultWidget(QWidget):
         ).clamp_bounds()
         self._cfg = new_cfg
         self.config_saved.emit(new_cfg)
-        self._vault_msg.setText("✅ 风控参数、网络代理与策略开关已保存并实时生效。")
+        if self._cloud_readonly:
+            self._vault_msg.setText("✅ 本机网络代理与桌面提醒设置已保存（风控参数由云端统一托管）。")
+        else:
+            self._vault_msg.setText("✅ 风控参数、网络代理与策略开关已保存并实时生效。")
         self._vault_msg.setStyleSheet(f"color: {GREEN}; font-size: 11.5px; border: none;")
 
     def _on_reset_shadow(self) -> None:

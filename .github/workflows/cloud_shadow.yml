@@ -13,6 +13,11 @@ on:
         required: false
         default: false
         type: boolean
+      unlock_kill_switch:
+        description: "Manually unlock tripped cloud kill switch & re-anchor daily CB"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -55,13 +60,29 @@ jobs:
         run: |
           mkdir -p /tmp/pw_state /tmp/pw_out
           echo "seeded_from_branch=false" >> "$GITHUB_OUTPUT"
-          if gh release download "$RELEASE_TAG" -p polyweather.db -D /tmp/pw_state --clobber 2>/dev/null; then
+          ASSETS="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
+          if printf '%s\n' "$ASSETS" | grep -Fxq "polyweather.db"; then
+            DL_OK=0
+            for attempt in 1 2 3; do
+              if gh release download "$RELEASE_TAG" -p polyweather.db -D /tmp/pw_state --clobber; then
+                DL_OK=1
+                break
+              fi
+              echo "Download attempt $attempt failed; retrying in 3s..." >&2
+              sleep 3
+            done
+            if [ "$DL_OK" -ne 1 ]; then
+              echo "ERROR: Failed to download existing polyweather.db after 3 attempts; aborting to prevent blank-DB overwrite." >&2
+              exit 1
+            fi
+            python -c "import sqlite3; c=sqlite3.connect('/tmp/pw_state/polyweather.db'); assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok'; c.close()"
             echo "Restored polyweather.db from release $RELEASE_TAG."
           else
             echo "No release asset polyweather.db yet; checking one-time seed-db branch..."
             if git ls-remote --exit-code --heads origin seed-db >/dev/null 2>&1; then
               git fetch --depth=1 origin seed-db
               git show FETCH_HEAD:initial_polyweather.db > /tmp/pw_state/polyweather.db
+              python -c "import sqlite3; c=sqlite3.connect('/tmp/pw_state/polyweather.db'); assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok'; c.close()"
               echo "Seeded polyweather.db from origin/seed-db."
               echo "seeded_from_branch=true" >> "$GITHUB_OUTPUT"
             else
@@ -73,7 +94,10 @@ jobs:
         run: |
           EXTRA_ARGS=""
           if [ "${{ inputs.reset_to_fresh_100 }}" = "true" ]; then
-            EXTRA_ARGS="--reset-bankroll 100"
+            EXTRA_ARGS="$EXTRA_ARGS --reset-bankroll 100"
+          fi
+          if [ "${{ inputs.unlock_kill_switch }}" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --unlock-kill-switch"
           fi
           python run_cloud_shadow.py \
             --db /tmp/pw_state/polyweather.db \
@@ -83,11 +107,36 @@ jobs:
 
       - name: Upload unified state to GitHub Release
         run: |
-          gh release upload "$RELEASE_TAG" \
-            /tmp/pw_out/polyweather.db \
-            /tmp/pw_out/cloud_status.json \
-            --clobber
-          gh release edit "$RELEASE_TAG" --notes-file /tmp/pw_out/CLOUD_SUMMARY.md
+          UP_OK=0
+          for attempt in 1 2 3; do
+            if gh release upload "$RELEASE_TAG" \
+              /tmp/pw_out/polyweather.db \
+              /tmp/pw_out/cloud_status.json \
+              --clobber; then
+              UP_OK=1
+              break
+            fi
+            echo "Upload attempt $attempt failed; retrying in 3s..." >&2
+            sleep 3
+          done
+          if [ "$UP_OK" -ne 1 ]; then
+            echo "ERROR: gh release upload failed after 3 attempts." >&2
+            exit 1
+          fi
+
+          EDIT_OK=0
+          for attempt in 1 2 3; do
+            if gh release edit "$RELEASE_TAG" --notes-file /tmp/pw_out/CLOUD_SUMMARY.md; then
+              EDIT_OK=1
+              break
+            fi
+            echo "Release edit attempt $attempt failed; retrying in 3s..." >&2
+            sleep 3
+          done
+          if [ "$EDIT_OK" -ne 1 ]; then
+            echo "ERROR: gh release edit failed after 3 attempts." >&2
+            exit 1
+          fi
 
       - name: Remove one-time seed-db branch if used
         if: steps.restore.outputs.seeded_from_branch == 'true'
@@ -99,16 +148,29 @@ jobs:
           EXISTING="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
           if ! printf '%s\n' "$EXISTING" | grep -Fxq "$TODAY_ASSET"; then
             cp /tmp/pw_out/polyweather.db "/tmp/pw_out/$TODAY_ASSET"
-            gh release upload "$RELEASE_TAG" "/tmp/pw_out/$TODAY_ASSET" --clobber
+            BUP_OK=0
+            for attempt in 1 2 3; do
+              if gh release upload "$RELEASE_TAG" "/tmp/pw_out/$TODAY_ASSET" --clobber; then
+                BUP_OK=1
+                break
+              fi
+              echo "Backup upload attempt $attempt failed; retrying in 3s..." >&2
+              sleep 3
+            done
+            if [ "$BUP_OK" -ne 1 ]; then
+              echo "ERROR: Daily backup upload failed after 3 attempts." >&2
+              exit 1
+            fi
             echo "Uploaded daily backup: $TODAY_ASSET"
           fi
           CUTOFF="$(date -u -d '14 days ago' +%Y-%m-%d)"
-          for asset in $EXISTING; do
+          while IFS= read -r asset; do
+            [ -z "$asset" ] && continue
             if printf '%s\n' "$asset" | grep -Eq '^polyweather-[0-9]{4}-[0-9]{2}-[0-9]{2}\.db$'; then
               ADATE="$(printf '%s' "$asset" | sed -E 's/^polyweather-([0-9]{4}-[0-9]{2}-[0-9]{2})\.db$/\1/')"
-              if [ "$ADATE" \< "$CUTOFF" ]; then
+              if [[ "$ADATE" < "$CUTOFF" ]]; then
                 echo "Deleting expired backup: $asset"
                 gh release delete-asset "$RELEASE_TAG" "$asset" --yes || true
               fi
             fi
-          done
+          done <<< "$EXISTING"

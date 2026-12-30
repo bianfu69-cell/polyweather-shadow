@@ -49,6 +49,7 @@ from polyweather.data_feeds.clob_rest import (
 from polyweather.data_feeds.clob_ws import ClobWebSocketWorker, LocalOrderBookStore
 from polyweather.data_feeds.gamma_client import fetch_active_weather_events, get_last_gamma_error
 from polyweather.data_feeds.metar_client import fetch_metar_batch, summarize_metar
+from polyweather.data_feeds.station_meta import is_us_icao
 from polyweather.data_feeds.weather_models import (
     compute_station_bias,
     fetch_nws_forecast,
@@ -75,16 +76,9 @@ except Exception:
     _BIAS_PARAMS = set()
 
 try:
-    _CAL_SIG = list(inspect.signature(calibrate_event_buckets).parameters.values())
-    _CAL_TAKES_BY_MODEL = (
-        len(_CAL_SIG) >= 2
-        and (
-            "by_model" in _CAL_SIG[1].name
-            or "dict" in str(_CAL_SIG[1].annotation).lower()
-        )
-    )
+    _NWS_PARAMS = set(inspect.signature(fetch_nws_forecast).parameters.keys())
 except Exception:
-    _CAL_TAKES_BY_MODEL = False
+    _NWS_PARAMS = set()
 
 
 def _parse_date(date_str: str) -> dt.date | None:
@@ -165,23 +159,43 @@ def _unpack_ensemble(
     ens_json: dict[str, Any] | list[Any] | None,
     target_date: str,
     temp_mode: str,
-) -> tuple[Any, list[float], int]:
+) -> tuple[dict[str, list[float]], list[float], int]:
     if not ens_json:
-        return {} if _CAL_TAKES_BY_MODEL else [], [], 0
+        return {}, [], 0
     res = extract_ensemble_by_model(ens_json, target_date, temp_mode)
     if isinstance(res, dict):
-        healthy = sum(1 for v in res.values() if v)
-        flat = [float(x) for vals in res.values() for x in (vals or [])]
-        return (res if _CAL_TAKES_BY_MODEL else flat), flat, healthy
+        by_model = {str(k): [float(x) for x in (v or [])] for k, v in res.items()}
+        healthy = sum(1 for v in by_model.values() if v)
+        flat = [x for vals in by_model.values() for x in vals]
+        return by_model, flat, healthy
     if isinstance(res, tuple) and len(res) >= 2:
         raw_m, healthy = res[0], int(res[1])
         if isinstance(raw_m, dict):
-            flat = [float(x) for vals in raw_m.values() for x in (vals or [])]
-            return (raw_m if _CAL_TAKES_BY_MODEL else flat), flat, healthy
+            by_model = {str(k): [float(x) for x in (v or [])] for k, v in raw_m.items()}
+            flat = [x for vals in by_model.values() for x in vals]
+            return by_model, flat, healthy
         flat = [float(x) for x in (raw_m or [])]
-        return raw_m, flat, healthy
+        return ({"ensemble": flat} if flat else {}), flat, healthy
     flat = [float(x) for x in (res or [])]
-    return flat, flat, (1 if flat else 0)
+    return ({"ensemble": flat} if flat else {}), flat, (1 if flat else 0)
+
+
+def _calibrate_ev_from_cache(
+    ev: WeatherEventData,
+    cached_ens: Any,
+    books_now: dict[str, OrderBookSnapshot],
+) -> None:
+    if isinstance(cached_ens, tuple) and len(cached_ens) == 2:
+        by_model_dict, flat_members = cached_ens
+    elif isinstance(cached_ens, dict):
+        by_model_dict = cached_ens
+        flat_members = [x for vals in cached_ens.values() for x in (vals or [])]
+    else:
+        by_model_dict = {}
+        flat_members = list(cached_ens or [])
+    calibrate_event_buckets(
+        ev, flat_members, books_now, model_groups=by_model_dict
+    )
 
 
 class TerminalOrchestrator(QObject):
@@ -225,6 +239,7 @@ class TerminalOrchestrator(QObject):
 
         self.book_store = LocalOrderBookStore()
         self.broker = ShadowBroker(db, self.cfg)
+        self.broker.set_read_only(self.is_cloud_sync_active())
         self.live_adapter = LiveClobAdapter(vault)
         self.ws_worker = ClobWebSocketWorker(self.book_store, self)
 
@@ -245,6 +260,7 @@ class TerminalOrchestrator(QObject):
         self._settling: bool = False
         self._strategy_running: bool = False
         self._cloud_syncing: bool = False
+        self._cloud_sync_gen: int = 0
         self._live_inflight: set[str] = set()
 
         self._last_book_emit_by_tok: dict[str, float] = {}
@@ -294,11 +310,13 @@ class TerminalOrchestrator(QObject):
         self._cloud_sync_timer.timeout.connect(lambda: self.sync_from_cloud_now(force=False))
 
     def _apply_local_prefs_to_cfg(self, cfg: RiskConfig) -> None:
-        if self.local_prefs.proxy_url:
-            cfg.proxy_url = self.local_prefs.proxy_url
         if self.is_cloud_sync_active():
+            cfg.proxy_url = self.local_prefs.proxy_url
             cfg.minimize_to_tray = bool(self.local_prefs.minimize_to_tray)
             cfg.desktop_notifications = bool(self.local_prefs.desktop_notifications)
+            cfg.trading_mode = "SHADOW"
+        elif self.local_prefs.proxy_url:
+            cfg.proxy_url = self.local_prefs.proxy_url
 
     def is_cloud_sync_active(self) -> bool:
         return bool(self.local_prefs.cloud_sync_enabled and self.local_prefs.cloud_sync_repo)
@@ -311,37 +329,82 @@ class TerminalOrchestrator(QObject):
         self,
         enabled: bool,
         repo: str,
-        tag: str = CLOUD_SYNC_DEFAULT_TAG,
+        tag: str | None = None,
     ) -> tuple[bool, str]:
         norm_repo = parse_github_repo(repo)
         if enabled and not norm_repo:
             return False, "请输入有效的 GitHub 仓库（格式 owner/repo 或完整链接）"
 
         with self._state_lock:
+            if enabled and self.cfg.trading_mode == "LIVE":
+                return False, "当前处于 LIVE 实盘模式，请先切回 SHADOW 影子模式再开启云端同步"
+            was_active = self.is_cloud_sync_active()
             self.local_prefs.cloud_sync_enabled = bool(enabled)
             if norm_repo:
                 self.local_prefs.cloud_sync_repo = norm_repo
-            self.local_prefs.cloud_sync_tag = str(tag or CLOUD_SYNC_DEFAULT_TAG).strip() or CLOUD_SYNC_DEFAULT_TAG
-            self.local_prefs.proxy_url = str(self.cfg.proxy_url or self.local_prefs.proxy_url or "").strip()
-            self.local_prefs.minimize_to_tray = bool(self.cfg.minimize_to_tray)
-            self.local_prefs.desktop_notifications = bool(self.cfg.desktop_notifications)
+            if tag is not None:
+                self.local_prefs.cloud_sync_tag = str(tag).strip() or CLOUD_SYNC_DEFAULT_TAG
+            else:
+                self.local_prefs.cloud_sync_tag = (
+                    str(self.local_prefs.cloud_sync_tag or CLOUD_SYNC_DEFAULT_TAG).strip()
+                    or CLOUD_SYNC_DEFAULT_TAG
+                )
+            if not was_active:
+                self.local_prefs.proxy_url = str(self.cfg.proxy_url or self.local_prefs.proxy_url or "").strip()
+                self.local_prefs.minimize_to_tray = bool(self.cfg.minimize_to_tray)
+                self.local_prefs.desktop_notifications = bool(self.cfg.desktop_notifications)
+            self._cloud_sync_gen += 1
+            self._cloud_syncing = False
             save_local_prefs(self.local_prefs, self._local_prefs_path)
             interval_ms = max(30, int(self.local_prefs.cloud_sync_interval_sec)) * 1000
             active = self.is_cloud_sync_active()
 
         self._cloud_sync_timer.setInterval(interval_ms)
         if active:
+            if not was_active:
+                try:
+                    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
+                    self.db.export_snapshot(
+                        self.db.db_path.parent / "backups" / f"pre_cloud_sync_{ts}.db"
+                    )
+                except Exception:
+                    pass
+            self.broker.set_read_only(True)
+            with self._state_lock:
+                self.cfg.trading_mode = "SHADOW"
             if self._running:
                 self._settlement_timer.stop()
                 self._equity_timer.stop()
                 if not self._cloud_sync_timer.isActive():
                     self._cloud_sync_timer.start()
-            self.cloud_sync_status.emit("SYNCING", f"正在同步 {self.local_prefs.cloud_sync_repo}...")
             self.sync_from_cloud_now(force=True)
             return True, f"已启用云端统一账本：{self.local_prefs.cloud_sync_repo}"
 
         self._cloud_sync_timer.stop()
-        if self._running:
+        self.broker.set_read_only(False)
+        if was_active:
+            new_cfg = self.db.load_risk_config()
+            with self._state_lock:
+                if self.local_prefs.proxy_url:
+                    new_cfg.proxy_url = self.local_prefs.proxy_url
+                new_cfg.minimize_to_tray = bool(self.local_prefs.minimize_to_tray)
+                new_cfg.desktop_notifications = bool(self.local_prefs.desktop_notifications)
+                self.cfg = new_cfg
+            self.broker.reload_from_db(new_cfg)
+            try:
+                self.broker.reconcile_on_startup()
+            except Exception:
+                pass
+            self._sync_cfg_kill_switch()
+            if self._running:
+                if not self._settlement_timer.isActive():
+                    self._settlement_timer.start()
+                if not self._equity_timer.isActive():
+                    self._equity_timer.start()
+            self._emit_account_and_gate(force=True)
+            self.log_updated.emit()
+            self.equity_updated.emit()
+        elif self._running:
             if not self._settlement_timer.isActive():
                 self._settlement_timer.start()
             if not self._equity_timer.isActive():
@@ -357,10 +420,29 @@ class TerminalOrchestrator(QObject):
             if self._cloud_syncing:
                 return
             self._cloud_syncing = True
+            gen = self._cloud_sync_gen
             prefs_copy = LocalPrefs.from_dict(self.local_prefs.to_dict())
-            eff_proxy = str(prefs_copy.proxy_url or self.cfg.proxy_url or "").strip()
+            eff_proxy = str(self.local_prefs.proxy_url or "").strip()
 
         self.cloud_sync_status.emit("SYNCING", f"正在拉取 {prefs_copy.cloud_sync_repo}...")
+
+        def _should_apply() -> bool:
+            with self._state_lock:
+                return (
+                    self.is_cloud_sync_active()
+                    and self._cloud_sync_gen == gen
+                    and not self._stop_event.is_set()
+                )
+
+        def _apply_snapshot(tmp_db: Path) -> None:
+            if not _should_apply():
+                raise RuntimeError("云端同步状态已变更，跳过过期快照")
+            new_cfg = self.broker.replace_db_from_snapshot(
+                tmp_db,
+                cfg_overlay=self._apply_local_prefs_to_cfg,
+            )
+            with self._state_lock:
+                self.cfg = new_cfg
 
         def _worker() -> None:
             try:
@@ -370,19 +452,24 @@ class TerminalOrchestrator(QObject):
                     force=force,
                     prefs_path=self._local_prefs_path,
                     proxy_url=eff_proxy,
+                    persist_prefs=False,
+                    should_apply=_should_apply,
+                    apply_fn=_apply_snapshot,
+                    stop_event=self._stop_event,
+                    retries=2,
                 )
                 with self._state_lock:
-                    self.local_prefs.last_synced_sha256 = prefs_copy.last_synced_sha256
-                    self.local_prefs.last_synced_at = prefs_copy.last_synced_at
-                    self.local_prefs.last_cloud_run_at = prefs_copy.last_cloud_run_at
+                    if self._cloud_sync_gen != gen or not self.is_cloud_sync_active():
+                        return
+                    if ok:
+                        self.local_prefs.last_synced_sha256 = prefs_copy.last_synced_sha256
+                        self.local_prefs.last_synced_at = prefs_copy.last_synced_at
+                        self.local_prefs.last_cloud_run_at = prefs_copy.last_cloud_run_at
+                        if changed:
+                            save_local_prefs(self.local_prefs, self._local_prefs_path)
 
                 if ok:
                     if changed:
-                        new_cfg = self.db.load_risk_config()
-                        with self._state_lock:
-                            self._apply_local_prefs_to_cfg(new_cfg)
-                            self.cfg = new_cfg
-                        self.broker.reload_from_db(new_cfg)
                         self._sync_cfg_kill_switch()
                         self._emit_account_and_gate(force=True)
                         self.log_updated.emit()
@@ -398,12 +485,16 @@ class TerminalOrchestrator(QObject):
                     self.cloud_sync_status.emit("ERR", msg)
                     self.feed_status.emit(f"☁ 云端同步失败：{msg}")
             except Exception as exc:
+                with self._state_lock:
+                    if self._cloud_sync_gen != gen or not self.is_cloud_sync_active():
+                        return
                 err_txt = f"云端同步异常: {exc}"
                 self.cloud_sync_status.emit("ERR", err_txt)
                 self.feed_status.emit(f"☁ {err_txt}")
             finally:
                 with self._state_lock:
-                    self._cloud_syncing = False
+                    if self._cloud_sync_gen == gen:
+                        self._cloud_syncing = False
 
         self._spawn_worker(_worker, name="pw-cloud-sync")
 
@@ -566,33 +657,45 @@ class TerminalOrchestrator(QObject):
             self._paused = bool(paused)
         state_cn = "已暂停自动模拟下单" if paused else "已恢复自动模拟下单"
         self.feed_status.emit(state_cn)
-        self.db.log_action(
-            engine="SYSTEM",
-            action="SYSTEM",
-            cash_after=self.db.get_cash_usd(self.cfg.initial_bankroll_usd),
-            detail_cn=state_cn,
-        )
+        if not self.is_cloud_sync_active():
+            self.db.log_action(
+                engine="SYSTEM",
+                action="SYSTEM",
+                cash_after=self.db.get_cash_usd(self.cfg.initial_bankroll_usd),
+                detail_cn=state_cn,
+            )
         self.log_updated.emit()
 
     def update_config(self, cfg: RiskConfig) -> None:
+        cloud_active = self.is_cloud_sync_active()
         with self._state_lock:
             old_proxy = self.cfg.proxy_url
-            cfg.kill_switch_tripped = self.broker.cfg.kill_switch_tripped
-            cfg.kill_switch_reason = self.broker.cfg.kill_switch_reason
-            cfg.clamp_bounds()
-            self.cfg = cfg
-            proxy_changed = str(cfg.proxy_url or "") != str(old_proxy or "")
-            self.local_prefs.proxy_url = str(cfg.proxy_url or "").strip()
-            self.local_prefs.minimize_to_tray = bool(cfg.minimize_to_tray)
-            self.local_prefs.desktop_notifications = bool(cfg.desktop_notifications)
+            new_proxy = str(cfg.proxy_url or "").strip()
+            new_tray = bool(cfg.minimize_to_tray)
+            new_notify = bool(cfg.desktop_notifications)
+            proxy_changed = new_proxy != str(old_proxy or "")
+
+            self.local_prefs.proxy_url = new_proxy
+            self.local_prefs.minimize_to_tray = new_tray
+            self.local_prefs.desktop_notifications = new_notify
             save_local_prefs(self.local_prefs, self._local_prefs_path)
 
-        if not self.is_cloud_sync_active():
-            self.broker.update_config(cfg)
+            if cloud_active:
+                self.cfg.proxy_url = new_proxy
+                self.cfg.minimize_to_tray = new_tray
+                self.cfg.desktop_notifications = new_notify
+            else:
+                cfg.kill_switch_tripped = self.broker.cfg.kill_switch_tripped
+                cfg.kill_switch_reason = self.broker.cfg.kill_switch_reason
+                cfg.clamp_bounds()
+                self.cfg = cfg
+
+        if not cloud_active:
+            self.broker.update_config(self.cfg)
         if proxy_changed:
-            configure_proxy(cfg.proxy_url)
+            configure_proxy(new_proxy)
             if hasattr(self.ws_worker, "set_proxy"):
-                self.ws_worker.set_proxy(cfg.proxy_url)
+                self.ws_worker.set_proxy(new_proxy)
 
         self._emit_account_and_gate(force=True)
         self.log_updated.emit()
@@ -783,7 +886,7 @@ class TerminalOrchestrator(QObject):
                 self.broker.update_book_cache_only(book)
             elif self.broker.has_active_interest(token_id):
                 def _run_book() -> None:
-                    if self._stop_event.is_set():
+                    if self._stop_event.is_set() or self.is_cloud_sync_active():
                         return
                     fills = self.broker.on_book_update(book)
                     if fills:
@@ -825,7 +928,7 @@ class TerminalOrchestrator(QObject):
             return
 
         def _run_trade() -> None:
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or self.is_cloud_sync_active():
                 return
             fills = self.broker.on_trade_print(trade)
             if fills:
@@ -1050,6 +1153,7 @@ class TerminalOrchestrator(QObject):
                 rest_books = fetch_orderbooks_parallel(sub_tokens, max_workers=20)
                 for snap in rest_books.values():
                     self.book_store.set_snapshot(snap)
+                    self.broker.update_book_cache_only(snap)
 
                 # Never unsubscribe active exposure tokens!
                 self.ws_worker.set_tokens(sub_tokens)
@@ -1091,12 +1195,15 @@ class TerminalOrchestrator(QObject):
                 if self._stop_event.is_set():
                     return
 
-                # NWS verification for US stations (K*)
+                # NWS verification for US stations
                 nws_futs_args = [
-                    ev for ev in primary_events if ev.icao and ev.icao.upper().startswith("K")
+                    ev
+                    for ev in primary_events
+                    if ev.is_us_station or is_us_icao(ev.icao or "")
                 ]
                 nws_map: dict[str, tuple[float | None, str]] = {}
                 if nws_futs_args:
+                    nws_kwargs = {"is_us": True} if "is_us" in _NWS_PARAMS else {}
                     with ThreadPoolExecutor(max_workers=6) as pool:
                         nf = {}
                         for ev in nws_futs_args:
@@ -1111,6 +1218,7 @@ class TerminalOrchestrator(QObject):
                                         td,
                                         ev.temp_mode,
                                         ev.unit,
+                                        **nws_kwargs,
                                     )
                                 ] = ev.event_id
                         for fut in as_completed(nf):
@@ -1192,12 +1300,14 @@ class TerminalOrchestrator(QObject):
                     if ev.event_id in nws_map:
                         ev.nws_temp, ev.nws_desc = nws_map[ev.event_id]
 
-                    cal_arg, flat_members, healthy_models = _unpack_ensemble(
+                    by_model_dict, flat_members, healthy_models = _unpack_ensemble(
                         ens_json, ev.target_date, ev.temp_mode
                     )
                     ev.healthy_models = healthy_models
-                    new_ens_cache[ev.event_id] = cal_arg
-                    calibrate_event_buckets(ev, cal_arg, books_now)
+                    new_ens_cache[ev.event_id] = (by_model_dict, flat_members)
+                    calibrate_event_buckets(
+                        ev, flat_members, books_now, model_groups=by_model_dict
+                    )
                     ev.calibrated = bool(flat_members or ev.metar is not None or ev.buckets)
 
                 nwp_ok_cnt = sum(1 for ev in primary_events if ev.ensemble_count > 0)
@@ -1278,7 +1388,7 @@ class TerminalOrchestrator(QObject):
                                 fetch_window_start_utc=fetch_window_start_utc,
                             )
                     if ev.calibrated:
-                        calibrate_event_buckets(ev, ens_cache.get(ev.event_id, []), books_now)
+                        _calibrate_ev_from_cache(ev, ens_cache.get(ev.event_id), books_now)
 
                 icao_ok_cnt = sum(1 for ic in unique_icaos if metar_map.get(ic) is not None)
                 self._update_feed_heartbeats(metar_ok=icao_ok_cnt, metar_total=len(unique_icaos))
@@ -1309,7 +1419,7 @@ class TerminalOrchestrator(QObject):
             return []
 
         for ev in events:
-            calibrate_event_buckets(ev, ens_cache.get(ev.event_id, []), books_now)
+            _calibrate_ev_from_cache(ev, ens_cache.get(ev.event_id), books_now)
 
         signals = generate_signals(events, books_now, cfg)
         with self._state_lock:
@@ -1334,7 +1444,7 @@ class TerminalOrchestrator(QObject):
         if auto_exec and cfg.auto_shadow_execute and not paused and not wake_paused and not cfg.kill_switch_tripped:
             placed_any = False
             for s in signals:
-                if self._stop_event.is_set():
+                if self._stop_event.is_set() or self.is_cloud_sync_active():
                     break
                 if s.rejected_reason:
                     continue
@@ -1350,13 +1460,15 @@ class TerminalOrchestrator(QObject):
 
     def _run_settlement_check(self) -> None:
         try:
+            if self.is_cloud_sync_active():
+                return
             open_pos = self.db.get_positions(statuses=("OPEN", "ONE_LEGGED_EXPOSED"), limit=500)
             if not open_pos:
                 return
             cids = sorted({p["condition_id"] for p in open_pos if p.get("condition_id")})
             settled_any = False
             for cid in cids:
-                if self._stop_event.is_set():
+                if self._stop_event.is_set() or self.is_cloud_sync_active():
                     break
                 res = fetch_market_resolution(cid)
                 if not res or not res.get("closed"):
@@ -1365,6 +1477,8 @@ class TerminalOrchestrator(QObject):
                 if winner not in ("YES", "NO"):
                     continue
                 for p in open_pos:
+                    if self._stop_event.is_set() or self.is_cloud_sync_active():
+                        break
                     if p["condition_id"] != cid:
                         continue
                     won = str(p["side"]).upper() == winner

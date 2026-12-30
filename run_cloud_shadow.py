@@ -22,6 +22,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional fresh shadow bankroll USD to reset before running (leave unset to continue ledger).",
     )
+    parser.add_argument(
+        "--unlock-kill-switch",
+        action="store_true",
+        help="Manually unlock a tripped cloud kill switch and re-anchor daily CB.",
+    )
     args = parser.parse_args(argv)
 
     status = run_cloud_cycle(
@@ -30,6 +35,7 @@ def main(argv: list[str] | None = None) -> int:
         run_id=args.run_id,
         top_n=args.top_n,
         reset_fresh_bankroll=args.reset_bankroll,
+        unlock_kill_switch=args.unlock_kill_switch,
     )
     print(json.dumps(
         {
@@ -37,6 +43,7 @@ def main(argv: list[str] | None = None) -> int:
             "run_id": status["run_id"],
             "db_sha256": status["db_sha256"],
             "db_size_bytes": status["db_size_bytes"],
+            "kill_switch_tripped": status.get("kill_switch_tripped"),
             "equity_usd": status["summary"].get("equity_usd"),
             "settled_count": status["gate"].get("settled_count"),
             "cycle_stats": status["cycle_stats"],

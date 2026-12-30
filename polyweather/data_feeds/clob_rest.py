@@ -394,63 +394,98 @@ def fetch_market_resolution(condition_id: str, timeout: float = 7.0) -> dict[str
 
 def fetch_market_trades_v2(
     condition_id: str,
-    limit: int = 200,
+    limit: int = 500,
     timeout: float = 12.0,
+    *,
+    max_pages: int = 3,
+    since_ms: int = 0,
+    raise_on_error: bool = False,
 ) -> list[dict[str, Any]]:
     """Fetch recent public trades for a condition from Polymarket Data API v2.
 
-    Returns normalized trade dicts sorted ascending by ``(timestamp_ms, tx_key)``.
+    Supports cursor pagination and returns normalized trade dicts sorted
+    ascending by ``(timestamp_ms, tx_key)``.
     """
     cid = str(condition_id or "").strip()
     if not cid:
         return []
     lim = max(1, min(1000, int(limit)))
-    url = f"{DATA_API_V2_BASE}/trades?condition={urllib.parse.quote(cid)}&limit={lim}"
-    try:
-        payload = http_get_json(url, timeout=timeout)
-    except Exception:
-        return []
-
-    if isinstance(payload, dict):
-        raw_rows = payload.get("data")
-        rows = raw_rows if isinstance(raw_rows, list) else []
-    elif isinstance(payload, list):
-        rows = payload
-    else:
-        return []
-
+    max_p = max(1, int(max_pages))
     out: list[dict[str, Any]] = []
-    for r in rows:
-        if not isinstance(r, dict):
-            continue
-        token_id = str(r.get("token_id") or r.get("asset") or "").strip()
-        side = str(r.get("side") or "").strip().upper()
-        price = _to_float(r.get("price"))
-        size = _to_float(r.get("size"))
-        raw_ts = _to_float(r.get("timestamp"))
-        if not token_id or side not in ("BUY", "SELL"):
-            continue
-        if price is None or size is None or raw_ts is None:
-            continue
-        if price <= 0.0 or price >= 1.0 or size <= 0.0 or raw_ts <= 0.0:
-            continue
-        ts_ms = int(raw_ts * 1000.0) if raw_ts < 1e11 else int(raw_ts)
-        if ts_ms <= 0:
-            continue
-        tx_hash = str(r.get("transaction_hash") or r.get("transactionHash") or "").strip()
-        tx_key = f"{tx_hash}:{token_id}:{side}:{price:.6f}:{size:.4f}:{ts_ms}"
-        out.append(
-            {
-                "tx_key": tx_key,
-                "token_id": token_id,
-                "condition_id": str(r.get("condition_id") or r.get("conditionId") or cid).strip(),
-                "side": side,
-                "price": float(price),
-                "size": float(size),
-                "timestamp_ms": ts_ms,
-                "tx_hash": tx_hash,
-            }
-        )
+    seen_counts: dict[str, int] = {}
+    cursor = ""
+    pages = 0
+
+    while pages < max_p:
+        url = f"{DATA_API_V2_BASE}/trades?condition={urllib.parse.quote(cid)}&limit={lim}"
+        if cursor:
+            url += f"&cursor={urllib.parse.quote(cursor)}"
+        try:
+            payload = http_get_json(url, timeout=timeout)
+        except Exception:
+            if raise_on_error:
+                raise
+            break
+
+        pages += 1
+        has_more = False
+        next_cursor = ""
+        if isinstance(payload, dict):
+            raw_rows = payload.get("data")
+            rows = raw_rows if isinstance(raw_rows, list) else []
+            pag = payload.get("pagination")
+            if isinstance(pag, dict):
+                has_more = bool(pag.get("has_more") or pag.get("hasMore"))
+                next_cursor = str(pag.get("next_cursor") or pag.get("nextCursor") or "").strip()
+        elif isinstance(payload, list):
+            rows = payload
+        else:
+            break
+
+        page_oldest_ms: int | None = None
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            token_id = str(r.get("token_id") or r.get("asset") or "").strip()
+            side = str(r.get("side") or "").strip().upper()
+            price = _to_float(r.get("price"))
+            size = _to_float(r.get("size"))
+            raw_ts = _to_float(r.get("timestamp"))
+            if not token_id or side not in ("BUY", "SELL"):
+                continue
+            if price is None or size is None or raw_ts is None:
+                continue
+            if price <= 0.0 or price >= 1.0 or size <= 0.0 or raw_ts <= 0.0:
+                continue
+            ts_ms = int(raw_ts * 1000.0) if raw_ts < 1e11 else int(raw_ts)
+            if ts_ms <= 0:
+                continue
+            if page_oldest_ms is None or ts_ms < page_oldest_ms:
+                page_oldest_ms = ts_ms
+            tx_hash = str(r.get("transaction_hash") or r.get("transactionHash") or "").strip()
+            wallet = str(r.get("proxy_wallet") or r.get("proxyWallet") or "").strip().lower()
+            base_key = f"{tx_hash}:{wallet}:{token_id}:{side}:{price:.6f}:{size:.4f}:{ts_ms}"
+            occ = seen_counts.get(base_key, 0) + 1
+            seen_counts[base_key] = occ
+            tx_key = base_key if occ == 1 else f"{base_key}#{occ}"
+            out.append(
+                {
+                    "tx_key": tx_key,
+                    "token_id": token_id,
+                    "condition_id": str(r.get("condition_id") or r.get("conditionId") or cid).strip(),
+                    "side": side,
+                    "price": float(price),
+                    "size": float(size),
+                    "timestamp_ms": ts_ms,
+                    "tx_hash": tx_hash,
+                }
+            )
+
+        if not has_more or not next_cursor or next_cursor == cursor:
+            break
+        if since_ms > 0 and page_oldest_ms is not None and page_oldest_ms < since_ms:
+            break
+        cursor = next_cursor
 
     out.sort(key=lambda item: (item["timestamp_ms"], item["tx_key"]))
     return out
