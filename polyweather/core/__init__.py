@@ -5,7 +5,6 @@ from polyweather.core.calibration import (
     compute_brier_skill_score,
     extract_ensemble_members,
 )
-from polyweather.core.live_adapter import LiveClobAdapter
 from polyweather.core.shadow_broker import ShadowBroker
 from polyweather.core.strategies import (
     calc_weather_taker_fee,
@@ -23,3 +22,12 @@ __all__ = [
     "ShadowBroker",
     "LiveClobAdapter",
 ]
+
+
+def __getattr__(name: str):
+    """Lazily import LiveClobAdapter so headless shadow runs never load vault/clob deps."""
+    if name == "LiveClobAdapter":
+        from polyweather.core.live_adapter import LiveClobAdapter
+
+        return LiveClobAdapter
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
