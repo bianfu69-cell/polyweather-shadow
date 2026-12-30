@@ -1,0 +1,21 @@
+# Virtual environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Secrets & local encrypted vault (NEVER commit!)
+data/vault.enc
+*.enc
+.env
+.env.*
+
+# Runtime local SQLite ledger & machine-local state
+data/polyweather.db
+data/polyweather.db-wal
+data/polyweather.db-shm
+data/local_prefs.json
+data/terminal.log*
+data/cloud_tmp/
+*.log
+*.tmp

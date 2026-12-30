@@ -1,0 +1,114 @@
+name: PolyWeather Cloud Shadow (V2)
+
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      reset_to_fresh_100:
+        description: "Reset shadow ledger to fresh $100 (WARNING: clears history)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: polyweather-cloud-shadow
+  cancel-in-progress: false
+
+jobs:
+  shadow-cycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: cloud-state
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-cloud.txt
+
+      - name: Install headless cloud dependencies
+        run: pip install -r requirements-cloud.txt
+
+      - name: Ensure rolling Release exists
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --title "PolyWeather Cloud Shadow State" \
+              --notes "Automated unified shadow ledger (V2, zero secrets)."
+          fi
+
+      - name: Restore ledger DB (Release asset or one-time seed-db branch)
+        id: restore
+        run: |
+          mkdir -p /tmp/pw_state /tmp/pw_out
+          echo "seeded_from_branch=false" >> "$GITHUB_OUTPUT"
+          if gh release download "$RELEASE_TAG" -p polyweather.db -D /tmp/pw_state --clobber 2>/dev/null; then
+            echo "Restored polyweather.db from release $RELEASE_TAG."
+          else
+            echo "No release asset polyweather.db yet; checking one-time seed-db branch..."
+            if git ls-remote --exit-code --heads origin seed-db >/dev/null 2>&1; then
+              git fetch --depth=1 origin seed-db
+              git show FETCH_HEAD:initial_polyweather.db > /tmp/pw_state/polyweather.db
+              echo "Seeded polyweather.db from origin/seed-db."
+              echo "seeded_from_branch=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "No seed-db branch found; starting a new SQLite ledger."
+            fi
+          fi
+
+      - name: Run headless V2 shadow cycle
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ inputs.reset_to_fresh_100 }}" = "true" ]; then
+            EXTRA_ARGS="--reset-bankroll 100"
+          fi
+          python run_cloud_shadow.py \
+            --db /tmp/pw_state/polyweather.db \
+            --out-dir /tmp/pw_out \
+            --run-id "${{ github.run_id }}" \
+            $EXTRA_ARGS
+
+      - name: Upload unified state to GitHub Release
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            /tmp/pw_out/polyweather.db \
+            /tmp/pw_out/cloud_status.json \
+            --clobber
+          gh release edit "$RELEASE_TAG" --notes-file /tmp/pw_out/CLOUD_SUMMARY.md
+
+      - name: Remove one-time seed-db branch if used
+        if: steps.restore.outputs.seeded_from_branch == 'true'
+        run: git push origin --delete seed-db || true
+
+      - name: Save daily backup & prune backups older than 14 days
+        run: |
+          TODAY_ASSET="polyweather-$(date -u +%Y-%m-%d).db"
+          EXISTING="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
+          if ! printf '%s\n' "$EXISTING" | grep -Fxq "$TODAY_ASSET"; then
+            cp /tmp/pw_out/polyweather.db "/tmp/pw_out/$TODAY_ASSET"
+            gh release upload "$RELEASE_TAG" "/tmp/pw_out/$TODAY_ASSET" --clobber
+            echo "Uploaded daily backup: $TODAY_ASSET"
+          fi
+          CUTOFF="$(date -u -d '14 days ago' +%Y-%m-%d)"
+          for asset in $EXISTING; do
+            if printf '%s\n' "$asset" | grep -Eq '^polyweather-[0-9]{4}-[0-9]{2}-[0-9]{2}\.db$'; then
+              ADATE="$(printf '%s' "$asset" | sed -E 's/^polyweather-([0-9]{4}-[0-9]{2}-[0-9]{2})\.db$/\1/')"
+              if [ "$ADATE" \< "$CUTOFF" ]; then
+                echo "Deleting expired backup: $asset"
+                gh release delete-asset "$RELEASE_TAG" "$asset" --yes || true
+              fi
+            fi
+          done
