@@ -15,7 +15,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", required=True, help="Path to working SQLite DB file.")
     parser.add_argument("--out-dir", required=True, help="Directory for exported DB and cloud_status.json.")
     parser.add_argument("--run-id", default="", help="Optional run identifier (e.g. GITHUB_RUN_ID).")
-    parser.add_argument("--top-n", type=int, default=18, help="Number of top weather events to evaluate.")
+    parser.add_argument("--top-n", type=int, default=36, help="Number of top weather events to evaluate.")
     parser.add_argument(
         "--reset-bankroll",
         type=float,

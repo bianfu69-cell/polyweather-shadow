@@ -274,14 +274,25 @@ def calibrate_event_buckets(
     metar = event.metar
     temp_mode = event.temp_mode.upper()
 
+    local_today: dt.date | None = None
+    if metar is not None and metar.local_now_str:
+        m_date = re.match(r"(\d{4}-\d{2}-\d{2})", str(metar.local_now_str).strip())
+        if m_date:
+            try:
+                local_today = dt.date.fromisoformat(m_date.group(1))
+            except ValueError:
+                local_today = None
+    if local_today is None:
+        local_today = _resolve_local_today(event)
+
+    try:
+        td: dt.date | None = dt.date.fromisoformat(str(event.target_date))
+    except ValueError:
+        td = None
+
     if metar is not None:
         day_status = metar.day_status
     else:
-        local_today = _resolve_local_today(event)
-        try:
-            td = dt.date.fromisoformat(str(event.target_date))
-        except ValueError:
-            td = None
         if local_today is not None and td is not None:
             if td < local_today:
                 day_status = "PAST_NON_METAR"
@@ -363,14 +374,18 @@ def calibrate_event_buckets(
         for i in alive_indices:
             event.buckets[i].p_market = u_mkt
 
-    # Calibrated Gaussian kernel dressing bandwidth
+    # Horizon-aware Gaussian kernel dressing bandwidth
     if day_status == "IN_PROGRESS":
-        sigma_floor = 0.85 if is_c else 1.5
+        sigma_floor = 0.95 if is_c else 1.7
     else:
-        sigma_floor = 1.15 if is_c else 2.1
+        day_offset = (td - local_today).days if (td is not None and local_today is not None) else 1
+        if day_offset <= 1:
+            sigma_floor = 1.50 if is_c else 2.7
+        else:
+            sigma_floor = 1.85 if is_c else 3.3
 
     ens_std = float(event.ensemble_std or 0.0)
-    sigma_dress = math.sqrt(max(sigma_floor ** 2 - ens_std ** 2, (0.35 * sigma_floor) ** 2))
+    sigma_dress = math.sqrt(max(sigma_floor ** 2 - ens_std ** 2, (0.45 * sigma_floor) ** 2))
 
     # Late-evening intraday tightening & tail-center pull for IN_PROGRESS days
     dressed_families = healthy_families
@@ -398,9 +413,8 @@ def calibrate_event_buckets(
                         [min(m, obs_max_raw) - shift_down for m in fv] for fv in healthy_families
                     ]
                 else:
-                    pad = 0.2 if is_c else 0.35
                     dressed_families = [
-                        [min(m, obs_max_raw + pad) if m > obs_max_raw else m for m in fv]
+                        [min(m, obs_max_raw) for m in fv]
                         for fv in healthy_families
                     ]
 
@@ -423,25 +437,29 @@ def calibrate_event_buckets(
                         [max(m, obs_min_raw) + shift_up for m in fv] for fv in healthy_families
                     ]
                 else:
-                    pad = 0.2 if is_c else 0.35
                     dressed_families = [
-                        [max(m, obs_min_raw - pad) if m < obs_min_raw else m for m in fv]
+                        [max(m, obs_min_raw) for m in fv]
                         for fv in healthy_families
                     ]
 
-    # Bayesian shrinkage weight (require healthy multi-model consensus & no NWS conflict)
+    # Bayesian shrinkage weight (require healthy multi-model consensus & NWS agreement for full weight)
     std_tight_thresh = 1.2 if is_c else 2.2
+    std_tight_non_us = 1.0 if is_c else 1.8
     if event.nws_agrees is False:
         w = 0.25
-    elif (
-        event.healthy_models >= 2
-        and event.ensemble_count >= 60
-        and (
-            event.nws_agrees is True
-            or (event.ensemble_std is not None and event.ensemble_std <= std_tight_thresh)
-        )
-    ):
-        w = 0.55
+    elif event.healthy_models >= 2 and event.ensemble_count >= 60:
+        if event.nws_agrees is True:
+            w = 0.55
+        elif (
+            event.healthy_models >= 3
+            and event.ensemble_std is not None
+            and event.ensemble_std <= std_tight_non_us
+        ):
+            w = 0.45
+        elif event.ensemble_std is not None and event.ensemble_std <= std_tight_thresh:
+            w = 0.42
+        else:
+            w = 0.40
     else:
         w = 0.40
     event.shrinkage_w = w

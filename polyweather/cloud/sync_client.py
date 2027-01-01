@@ -39,14 +39,18 @@ def build_release_asset_url(
     escaped_tag = urllib.parse.quote(norm_tag, safe="")
     url = f"https://github.com/{norm_repo}/releases/download/{escaped_tag}/{filename}"
     if cache_bust:
-        url = f"{url}?t={int(time.time())}"
+        url = f"{url}?t={time.time_ns()}"
     return url
 
 
 def _make_client(proxy_url: str = "", timeout: float = 20.0) -> httpx.Client:
     resolved = resolve_http_proxy(proxy_url)
+    if timeout >= 30.0:
+        timeout_cfg = httpx.Timeout(timeout, connect=15.0)
+    else:
+        timeout_cfg = httpx.Timeout(timeout, connect=min(10.0, timeout))
     return httpx.Client(
-        timeout=timeout,
+        timeout=timeout_cfg,
         follow_redirects=True,
         proxy=resolved,
         trust_env=False,
@@ -62,30 +66,50 @@ def fetch_cloud_status(
     repo: str,
     tag: str = CLOUD_SYNC_DEFAULT_TAG,
     proxy_url: str = "",
+    stop_event: threading.Event | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Fetch `cloud_status.json` from the GitHub Release."""
     norm_repo = parse_github_repo(repo)
     if not norm_repo:
         return None, "GitHub 仓库格式无效（应为 owner/repo）"
     url = build_release_asset_url(norm_repo, "cloud_status.json", tag=tag, cache_bust=True)
-    try:
-        with _make_client(proxy_url=proxy_url, timeout=20.0) as client:
-            resp = client.get(url)
-            if resp.status_code == 404:
-                return None, "云端 Release 尚未发布 cloud_status.json（请等待首轮 Actions 完成）"
-            resp.raise_for_status()
-            data = resp.json()
-            if not isinstance(data, dict):
-                return None, "cloud_status.json 格式异常（非 JSON 对象）"
-            return data, ""
-    except httpx.HTTPStatusError as exc:
-        return None, f"GitHub 返回 HTTP {exc.response.status_code}"
-    except httpx.TimeoutException:
-        return None, "连接 GitHub 超时，请检查网络或代理"
-    except httpx.ProxyError as exc:
-        return None, f"代理连接失败: {exc}"
-    except Exception as exc:
-        return None, f"读取云端状态失败: {exc}"
+    for attempt in range(2):
+        if stop_event is not None and stop_event.is_set():
+            return None, "已取消同步"
+        try:
+            with _make_client(proxy_url=proxy_url, timeout=20.0) as client:
+                resp = client.get(url)
+                if resp.status_code == 404:
+                    return None, "云端 Release 尚未发布 cloud_status.json（请等待首轮 Actions 完成）"
+                resp.raise_for_status()
+                data = resp.json()
+                if not isinstance(data, dict):
+                    return None, "cloud_status.json 格式异常（非 JSON 对象）"
+                return data, ""
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            if attempt == 0 and (code == 429 or code >= 500):
+                if not _wait_backoff(2.0, stop_event):
+                    return None, "已取消同步"
+                continue
+            return None, f"GitHub 返回 HTTP {code}"
+        except httpx.ProxyError as exc:
+            return None, f"代理连接失败: {exc}"
+        except httpx.TimeoutException:
+            if attempt == 0:
+                if not _wait_backoff(2.0, stop_event):
+                    return None, "已取消同步"
+                continue
+            return None, "连接 GitHub 超时，请检查网络或代理"
+        except httpx.NetworkError as exc:
+            if attempt == 0:
+                if not _wait_backoff(2.0, stop_event):
+                    return None, "已取消同步"
+                continue
+            return None, f"读取云端状态失败: {exc}"
+        except Exception as exc:
+            return None, f"读取云端状态失败: {exc}"
+    return None, "读取云端状态失败"
 
 
 def download_cloud_db(
@@ -249,7 +273,11 @@ def sync_cloud_to_local_db(
     tag = str(prefs.cloud_sync_tag or CLOUD_SYNC_DEFAULT_TAG).strip() or CLOUD_SYNC_DEFAULT_TAG
     eff_proxy = str(prefs.proxy_url if proxy_url is None else proxy_url or "").strip()
 
-    status, err = fetch_cloud_status(repo, tag=tag, proxy_url=eff_proxy)
+    status_kwargs: dict[str, Any] = {"tag": tag, "proxy_url": eff_proxy}
+    if stop_event is not None:
+        status_kwargs["stop_event"] = stop_event
+
+    status, err = fetch_cloud_status(repo, **status_kwargs)
     if status is None:
         return False, False, err, None
 
@@ -266,14 +294,21 @@ def sync_cloud_to_local_db(
         else:
             save_local_prefs(prefs)
 
-    if not force and remote_sha == str(prefs.last_synced_sha256 or "").strip().lower():
-        prefs.last_synced_at = now_iso
-        prefs.last_cloud_run_at = remote_ts
-        return True, False, "云端账本已是最新", status
-
     tmp_dir = db.db_path.parent / "cloud_tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     _prune_stale_tmp_files(tmp_dir, max_age_sec=3600.0)
+
+    local_db_empty = db.get_setting("shadow_cash_usd") is None
+    if (
+        not force
+        and not local_db_empty
+        and remote_sha == str(prefs.last_synced_sha256 or "").strip().lower()
+    ):
+        prefs.last_synced_at = now_iso
+        prefs.last_cloud_run_at = remote_ts
+        if persist_prefs:
+            _persist_prefs()
+        return True, False, "云端账本已是最新", status
 
     tmp_db = tmp_dir / f"sync_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.db"
     max_attempts = 1 + max(0, int(retries))
@@ -283,7 +318,7 @@ def sync_cloud_to_local_db(
             if attempt > 0:
                 if not _wait_backoff(2.0, stop_event):
                     return False, False, "已取消同步", status
-                refetched, refetch_err = fetch_cloud_status(repo, tag=tag, proxy_url=eff_proxy)
+                refetched, refetch_err = fetch_cloud_status(repo, **status_kwargs)
                 if refetched is None:
                     return False, False, refetch_err, status
                 status = refetched
@@ -291,9 +326,15 @@ def sync_cloud_to_local_db(
                 if not _SHA256_RE.fullmatch(remote_sha):
                     return False, False, "cloud_status.json 缺少有效的 SHA-256", status
                 remote_ts = str(status.get("updated_at") or "").strip()
-                if not force and remote_sha == str(prefs.last_synced_sha256 or "").strip().lower():
+                if (
+                    not force
+                    and not local_db_empty
+                    and remote_sha == str(prefs.last_synced_sha256 or "").strip().lower()
+                ):
                     prefs.last_synced_at = utc_now_iso()
                     prefs.last_cloud_run_at = remote_ts
+                    if persist_prefs:
+                        _persist_prefs()
                     return True, False, "云端账本已是最新", status
 
             dl_kwargs: dict[str, Any] = {
@@ -312,7 +353,21 @@ def sync_cloud_to_local_db(
                     tmp_db.unlink()
                 except OSError:
                     pass
-            is_retryable = ("404" in dl_err) or ("尚未发布" in dl_err) or ("SHA-256" in dl_err)
+            is_retryable = any(
+                tok in dl_err
+                for tok in (
+                    "404",
+                    "尚未发布",
+                    "SHA-256",
+                    "HTTP 429",
+                    "HTTP 5",
+                    "超时",
+                    "异常",
+                    "完整性",
+                    "SQLite",
+                    "为空",
+                )
+            )
             if not is_retryable or attempt + 1 >= max_attempts:
                 return False, False, dl_err, status
 

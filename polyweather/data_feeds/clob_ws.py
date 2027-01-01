@@ -337,7 +337,9 @@ class ClobWebSocketWorker(QThread):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._main_task: asyncio.Task[Any] | None = None
         self._session_task: asyncio.Task[Any] | None = None
+        self._wake_event: asyncio.Event | None = None
         self._force_reconnect_flag = False
+        self._attempt = 0
 
     def set_proxy(self, proxy_url: str) -> None:
         """Update explicit proxy override and reconnect active WebSocket session if changed."""
@@ -356,19 +358,30 @@ class ClobWebSocketWorker(QThread):
                 self._tokens = cleaned
                 self._tokens_version += 1
 
+    def start(self, *args: Any, **kwargs: Any) -> None:
+        """Clear stop signal before starting the thread to avoid early stop() races."""
+        self._stop_event.clear()
+        super().start(*args, **kwargs)
+
     def force_reconnect(self) -> None:
-        """Cancel the active WS session so the worker immediately reconnects (e.g. sleep/wake or proxy change)."""
+        """Cancel the active WS session or wake backoff sleep so the worker immediately reconnects."""
         with self._async_lock:
             self._force_reconnect_flag = True
-            if self._loop is not None and self._session_task is not None and not self._session_task.done():
-                self._loop.call_soon_threadsafe(self._session_task.cancel)
+            if self._loop is not None:
+                if self._session_task is not None and not self._session_task.done():
+                    self._loop.call_soon_threadsafe(self._session_task.cancel)
+                if self._wake_event is not None:
+                    self._loop.call_soon_threadsafe(self._wake_event.set)
 
     def stop(self) -> None:
         """Signal the worker thread to disconnect and abort active async tasks immediately."""
         self._stop_event.set()
         with self._async_lock:
-            if self._loop is not None and self._main_task is not None and not self._main_task.done():
-                self._loop.call_soon_threadsafe(self._main_task.cancel)
+            if self._loop is not None:
+                if self._wake_event is not None:
+                    self._loop.call_soon_threadsafe(self._wake_event.set)
+                if self._main_task is not None and not self._main_task.done():
+                    self._loop.call_soon_threadsafe(self._main_task.cancel)
 
     def _snapshot_tokens(self) -> tuple[list[str], int]:
         with self._tokens_lock:
@@ -456,6 +469,7 @@ class ClobWebSocketWorker(QThread):
                 for chunk in chunks[1:]:
                     await self._send_text(ws, json.dumps({"assets_ids": chunk, "operation": "subscribe"}))
 
+            self._attempt = 0
             self._emit_connected(True, f"WS 已连接 · 订阅 {len(subscribed_set)} 合约")
             last_ping = time.monotonic()
             last_rx_mono = time.monotonic()
@@ -504,11 +518,13 @@ class ClobWebSocketWorker(QThread):
     async def _run_loop(self) -> None:
         loop = asyncio.get_running_loop()
         main_task = asyncio.current_task()
+        wake_event = asyncio.Event()
         with self._async_lock:
             self._loop = loop
             self._main_task = main_task
+            self._wake_event = wake_event
 
-        attempt = 0
+        self._attempt = 0
         try:
             while not self._stop_event.is_set():
                 tokens, _ = self._snapshot_tokens()
@@ -521,7 +537,7 @@ class ClobWebSocketWorker(QThread):
                     self._force_reconnect_flag = False
                 try:
                     await session_task
-                    attempt = 0
+                    self._attempt = 0
                 except asyncio.CancelledError:
                     if self._stop_event.is_set():
                         raise
@@ -529,21 +545,33 @@ class ClobWebSocketWorker(QThread):
                         forced = self._force_reconnect_flag
                         self._force_reconnect_flag = False
                     if forced:
-                        attempt = 0
+                        self._attempt = 0
                         self.connected_changed.emit(False, "WS 正在重连...")
                         continue
                     raise
                 except Exception as exc:
                     if self._stop_event.is_set():
                         break
-                    delay = _BACKOFF_DELAYS[min(attempt, len(_BACKOFF_DELAYS) - 1)]
-                    attempt += 1
+                    delay = _BACKOFF_DELAYS[min(self._attempt, len(_BACKOFF_DELAYS) - 1)]
+                    self._attempt += 1
                     err_txt = str(exc) or exc.__class__.__name__
                     self.error_occurred.emit(err_txt)
                     self.connected_changed.emit(False, f"WS 断开 ({delay:.0f}s 后重连): {err_txt[:80]}")
-                    end_wait = time.monotonic() + delay
-                    while not self._stop_event.is_set() and time.monotonic() < end_wait:
-                        await asyncio.sleep(0.2)
+                    with self._async_lock:
+                        forced_early = self._force_reconnect_flag
+                        self._force_reconnect_flag = False
+                        wake_event.clear()
+                    if forced_early:
+                        self._attempt = 0
+                        continue
+                    try:
+                        await asyncio.wait_for(wake_event.wait(), timeout=delay)
+                    except asyncio.TimeoutError:
+                        pass
+                    with self._async_lock:
+                        if self._force_reconnect_flag:
+                            self._force_reconnect_flag = False
+                            self._attempt = 0
                 finally:
                     with self._async_lock:
                         self._session_task = None
@@ -553,10 +581,10 @@ class ClobWebSocketWorker(QThread):
             with self._async_lock:
                 self._session_task = None
                 self._main_task = None
+                self._wake_event = None
                 self._loop = None
 
     def run(self) -> None:
-        self._stop_event.clear()
         try:
             asyncio.run(self._run_loop())
         except Exception as exc:

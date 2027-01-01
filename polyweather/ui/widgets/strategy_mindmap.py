@@ -83,7 +83,8 @@ def _build_strategy_nodes() -> list[MindmapNodeData]:
             summary_cn=(
                 "本终端专为 Polymarket 天气温度市场打造，彻底杜绝黑箱信号与盲目跟单。"
                 "所有价格、概率、队列深度、手续费、偏差修正与风控决策均以可验证公式实时计算，"
-                "先在严格还原排队与真实成交的影子模拟盘中验真，达标后方可手动解锁极简学费档实盘。"
+                "先在严格还原排队与真实成交的影子模拟盘（含 GitHub 云端 24h 托管）中验真，"
+                "达标后方可手动解锁极简学费档实盘。"
             ),
             formula_text=(
                 "单笔预期净值 (EV)\n"
@@ -92,11 +93,11 @@ def _build_strategy_nodes() -> list[MindmapNodeData]:
                 "  Maker (postOnly) : fee = 0.0000\n"
                 "  Taker (吃单)      : fee = shares × 0.01 × p × (1 - p)"
             ),
-            params_hint="影子盘默认本金 $100 | 最小下单 shares ≥ 5 | 实盘开关默认锁定为 SHADOW",
+            params_hint="影子盘默认本金 $100 | 最小下单 shares ≥ 5 | 云端统一账本单写防分叉",
             pitfalls_cn=[
                 "严禁跳过影子盘验真直接上大仓位实盘。",
                 "市场盘口价格往往已隐含专业气象台预期，切勿拿未校准原始模型强行对赌。",
-                "引擎三（双边 MERGE 做市）运行于独立 $100 虚拟沙盒，不开放实盘。",
+                "引擎三（双边 MERGE 做市）运行于独立 $100 虚拟沙盒，云端模式自动禁用，不开放实盘。",
             ],
         ),
         # ── Branch 1: METAR_ARB (LEFT TOP) ────────────────────────────────
@@ -218,13 +219,13 @@ def _build_strategy_nodes() -> list[MindmapNodeData]:
             summary_cn=(
                 "在 HIGH 市场中，当 `obs_max_rounded > bucket.high` 时该档位已淘汰 (DEAD)，可直接买 NO。"
                 "当日处于 `IN_PROGRESS` 时，全天极值受实况边界折叠约束（`max(obs, rem)` / `min(obs, rem)`），"
-                "且随着当地进入晚间时段（核带宽 `sigma_floor` 收紧至 0.85℃ / 1.5°F），残余不确定性大幅下降。"
+                "且核带宽结合预报提前期 `sigma_floor`（`0.95 / 1.50 / 1.85°C`）与晚间实况降温/升温收紧，残余不确定性大幅下降。"
             ),
             formula_text=(
                 "HIGH 死档: obs_max_rounded > bucket.high ⇒ DEAD\n"
                 "LOW  死档: obs_min_rounded < bucket.low  ⇒ DEAD\n"
                 "进行中条件极值: HIGH=max(obs,rem) | LOW=min(obs,rem)\n"
-                "核带宽收紧: IN_PROGRESS 0.85°C/1.5°F vs FUTURE 1.15°C/2.1°F\n\n"
+                "按提前期 sigma_floor: 0.95°C (当日) / 1.50°C (次日) / 1.85°C (远期)\n\n"
                 "死档买 NO 净边际: edge = 1.0 - ask_no - taker_fee(ask_no)"
             ),
             params_hint="重点关注 ask_no ≤ 0.975 且扣费净边际 ≥ 1.5% 的机会",
@@ -237,34 +238,35 @@ def _build_strategy_nodes() -> list[MindmapNodeData]:
         MindmapNodeData(
             node_id="e2",
             title="引擎二：气象校准 + 0费率 Maker",
-            subtitle="概率优势 + 零手续费被动挂单",
+            subtitle="V2 时窗过滤 · 单场限 1 笔 · 0% 挂单",
             category="引擎二 · 概率做市",
             color=CYAN,
             parent_id="root",
             side="RIGHT",
             depth=1,
             summary_cn=(
-                "面对尚未发生的未来温度市场，单靠单一天气预报误差极大。"
-                "引擎二融合三大中心 122 成员等权集成预报、阻尼机场偏差修正以及向市场盘口收缩的贝叶斯后验，"
-                "只采用 0% 手续费的 postOnly Maker 挂单赚取正期望概率差，且需通过与市场中价 Alpha 门槛。"
+                "面对尚未发生的未来温度市场，引擎二融合三大中心 122 成员等权集成、阻尼机场偏差修正与向盘口收缩的贝叶斯后验，"
+                "仅在 `FUTURE` 全天及 `IN_PROGRESS` 当地 `09:00` 前的 `HIGH` 市场中运行（`IN_PROGRESS LOW` 全天拦截，"
+                "`:48–:58` 整点前避险仅在 `IN_PROGRESS` 生效），且同一 `event_slug` 最多只下 1 笔最优信号，TTL 硬封顶于当地 `09:00`/`00:00` 截止线。"
             ),
             formula_text=(
                 "edge_maker = p_cal(side) - bid_price   (fee = 0)\n"
-                "alpha_mid  = p_cal(side) - p_side_mid  ≥ e2_min_alpha (2.5%)\n\n"
-                "双边分层入场门槛:\n"
-                "  被动 YES (12¢-55¢): edge ≥ e2_yes_min_edge (6.0%)\n"
-                "  被动 NO  (70¢-92¢): edge ≥ e2_no_min_edge  (4.5%)"
+                "alpha_mid  = p_cal(side) - p_side_mid  ≥ e2_min_alpha (2.5%)\n"
+                "单事件限额 : 每 event_slug 最多 1 笔 (跨 YES/NO 择优)\n\n"
+                "双边分层入场门槛 (V2):\n"
+                "  被动 YES (12¢-55¢): edge ≥ 6.0%\n"
+                "  被动 NO  (70¢-82¢): edge ≥ 6.5% 且 EV/cost = edge/bid ≥ 8.0%"
             ),
-            params_hint="刷新周期 900s (15m) | 最小深度 ≥ $15 | 挂单 TTL = 1200s (20分钟)",
+            params_hint="时段: FUTURE + 09:00前HIGH | TTL 1200s(云端≥1800s) 封顶于 09:00/00:00 | 深度 ≥ $15",
             pitfalls_cn=[
-                "切勿用 Taker 吃单去追引擎二的边缘概率优势，手续费和滑点会迅速吞噬 Alpha。",
-                "若盘口流动性极差 (< $15) 或相对市场中价 Alpha 不足 2.5%，必须放弃挂单。",
+                "切勿用 Taker 吃单去追引擎二的边缘概率优势，也禁止在日间实况毒流时段 (≥09:00 / IN_PROGRESS LOW) 挂单。",
+                "高价 NO 若不限定 70¢-82¢ 与 ≥8% EV/cost 回报率，极易出现盈亏比失衡（赢小亏大）。",
             ],
         ),
         MindmapNodeData(
             node_id="e2_ens",
             title="3 大中心 122 成员等权集成",
-            subtitle="ECMWF + GFS + ICON (模型族等权 1/M)",
+            subtitle="ECMWF+GFS+ICON · horizon sigma_floor",
             category="引擎二 · 集合预报",
             color=CYAN,
             parent_id="e2",
@@ -272,19 +274,20 @@ def _build_strategy_nodes() -> list[MindmapNodeData]:
             depth=2,
             summary_cn=(
                 "通过 Open-Meteo Ensemble API 拉取全球三大核心数值中心（ECMWF IFS 51 + GFS 31 + ICON 40，"
-                "合计 122 条温度轨迹，不含 GEM）。计算概率时按模型族等权 `1/M`（M=3）加权平均，"
-                "防止成员数量最多的单一中心绑架整体分布。"
+                "合计 122 条温度轨迹，不含 GEM）。按模型族等权 `1/M` 加权平均，并根据预报提前期 (horizon) "
+                "设置分段高斯核平滑下限 `sigma_floor`（`0.95 / 1.50 / 1.85°C`），防止远期集合过度自信。"
             ),
             formula_text=(
                 "models = ['ecmwf_ifs025', 'gfs_seamless', 'icon_seamless']  (M ≤ 3)\n"
                 "P_ens(bucket_i) = (1 / M) × Σ_{m=1..M} P_family_m(bucket_i)\n"
-                "其中每个模型族内对成员做高斯核平滑 CDF 积分:\n"
-                "  P_family_m = mean( Φ((hi - T_k)/σ_dress) - Φ((lo - T_k)/σ_dress) )"
+                "分段核平滑下限 sigma_floor (V2):\n"
+                "  当日/短临: 0.95°C | 次日: 1.50°C | 远期 ≥2天: 1.85°C\n"
+                "  σ_dress = sqrt(max(σ_floor² - ens_std², (0.35×σ_floor)²))"
             ),
-            params_hint="模型族等权 1/M | 自动计算 ensemble_mean 与 ensemble_std 衡量分歧度",
+            params_hint="模型族等权 1/M | horizon sigma_floor: 0.95 / 1.50 / 1.85°C",
             pitfalls_cn=[
                 "若仅按成员数简单平均，ECMWF (51成员) 会天然比 GFS (31成员) 权重高出 64%，必须按模型族等权。",
-                "标准差过大（锋面过境/雷暴）时分布平坦，切勿重仓赌单一窄档位。",
+                "远期预报若沿用近端低 σ_floor，会导致边缘档位概率低估、误触发假高优势 NO 挂单。",
             ],
         ),
         MindmapNodeData(
@@ -343,36 +346,36 @@ def _build_strategy_nodes() -> list[MindmapNodeData]:
         ),
         MindmapNodeData(
             node_id="e2_nws",
-            title="NWS 交叉验证与 BSS 监控",
-            subtitle="美国官方预报 + 30笔样本门禁",
+            title="NWS 硬否决与 BSS 监控",
+            subtitle="美站硬拦截 (K/PA/PH/TJ/PG) + 30笔门禁",
             category="引擎二 · 质控校准",
             color=CYAN,
             parent_id="e2",
             side="RIGHT",
             depth=2,
             summary_cn=(
-                "对于美国站点 (`K*`)，接入 NWS (`api.weather.gov`) 官方人工订正预报作为一致性质控护栏。"
-                "同时每笔引擎二交易结算后自动写入 `bss_samples` 表，持续以 Brier Skill Score (BSS) "
-                "验证模型概率是否真正跑赢市场盘口。"
+                "对于美国及属地站点 (`K/PA/PH/TJ/PG`)，接入 NWS (`api.weather.gov`) 官方人工订正预报并实施硬否决 (hard veto)："
+                "若缺失 NWS 预报或与集成均值分歧，直接拦截该站点引擎二挂单。"
+                "同时每笔引擎二交易结算后自动写入 `bss_samples` 表，持续以 BSS 检验模型是否真正跑赢市场盘口。"
             ),
             formula_text=(
-                "BS_model  = mean( (p_cal    - outcome)² )\n"
-                "BS_market = mean( (p_market - outcome)² )\n\n"
+                "US Hard Veto: is_us_station (K/PA/PH/TJ/PG)\n"
+                "  and (nws_temp is None or nws_agrees == False) ⇒ 拦截引擎二\n\n"
                 "Brier Skill Score:\n"
                 "  BSS = 1 - (BS_model / BS_market)\n"
                 "实盘门禁要求: engine2_bss_samples ≥ 30 且 BSS > 0.0%"
             ),
-            params_hint="门禁要求: 引擎二 BSS 样本 ≥ 30 笔且 BSS > 0.0% 才能亮绿灯",
+            params_hint="美国站点 NWS 硬否决 | 门禁要求: 引擎二 BSS 样本 ≥ 30 笔且 BSS > 0.0%",
             pitfalls_cn=[
+                "美国本地人工订正对海风/逆温常比纯全球模式更灵敏，NWS 缺失或分歧时硬否决可防重大逆向选择。",
                 "少数几笔靠运气盈利不能说明模型有效，必须积累满 ≥30 笔已结算 BSS 样本。",
-                "NWS 交叉核验仅覆盖美国站点；非美机场需更加依赖集成离散度过滤。",
             ],
         ),
         # ── Branch 3: MERGE_SANDBOX (LEFT BOTTOM) ─────────────────────────
         MindmapNodeData(
             node_id="e3",
             title="引擎三：双边 MERGE 做市沙盒",
-            subtitle="独立 $100 虚拟账本 · 永不进门禁与实盘",
+            subtitle="独立 $100 虚拟账本 · 云端禁用 · 永不实盘",
             category="引擎三 · 做市沙盒",
             color=PURPLE,
             parent_id="root",
@@ -381,14 +384,15 @@ def _build_strategy_nodes() -> list[MindmapNodeData]:
             summary_cn=(
                 "针对同一二元市场同时挂出 YES 与 NO 双边 Maker 买单。"
                 "若双边皆以合计 ≤ 98.0¢ 成交，即可通过 MERGE 兑回 $1.00 现金锁定无风险价差。"
-                "引擎三完全隔离于独立的 $100 虚拟沙盒账本中运行，不占用实盘门禁资金池，也永久不开放实盘。"
+                "引擎三完全隔离于独立的 $100 虚拟沙盒账本中运行（仅本地桌面端可用，GitHub 云端模式自动禁用），不占用门禁资金，也永久不开放实盘。"
             ),
             formula_text=(
                 "配对成本: sum_price = bid_yes + bid_no ≤ e3_max_pair_sum (0.980)\n"
                 "点差过滤: e3_min_spread (2¢) ≤ spread ≤ e3_max_spread (5¢)\n"
-                "理论毛利: gross_spread = (1.00 - sum_price) × shares"
+                "理论毛利: gross_spread = (1.00 - sum_price) × shares\n"
+                "云端覆盖: engine3_sandbox_enabled = False (仅本地沙盒运行)"
             ),
-            params_hint="⚠ 独立 $100 虚拟沙盒 | 配对和 ≤ 98.0¢ | 价差限 2¢~5¢ | 单边超时 180s",
+            params_hint="⚠ 独立 $100 虚拟沙盒 | 云端模式自动禁用 | 配对和 ≤ 98.0¢ | 单边超时 180s",
             pitfalls_cn=[
                 "双边挂单极易先成交“走坏的那一边”（逆向选择），另一边永远挂不到。",
                 "薄流动性市场（价差 30¢）存在严重假象陷阱，因此必须限定 max_spread ≤ 5¢。",
@@ -445,28 +449,28 @@ def _build_strategy_nodes() -> list[MindmapNodeData]:
         MindmapNodeData(
             node_id="e3_unwind",
             title="相对点差逆向漂移止损",
-            subtitle="adverse_drift > 2.5¢ 或超时 180s 强平",
+            subtitle="5s 宽限期 · adverse_drift > 2.5¢ 强平",
             category="引擎三 · 止损机制",
             color=PURPLE,
             parent_id="e3",
             side="LEFT",
             depth=2,
             summary_cn=(
-                "放弃死板的固定 1.02 跨价阈值，改为盯紧“对侧卖一价相对于进场基准的逆向漂移”。"
-                "一旦逆向漂移超过 `e3_max_adverse_drift` (默认 2.5¢) 或单边暴露满 180 秒，"
-                "立即撤销悬空挂单并按买一价主动平仓脱身 (UNWIND)。"
+                "单边成交后先给予 `5s` 宽限期 (`_E3_GRACE_SEC = 5.0s`) 过滤瞬时盘口抖动；"
+                "随后持续监控跨对侧卖一价相对于初始进场点差的逆向漂移 `adverse_drift`。"
+                "一旦逆向漂移超过 `2.5¢` 或单边暴露满 `180s`，立即撤销悬空挂单并按最优买一 VWAP 强平脱身 (UNWIND)。"
             ),
             formula_text=(
-                "adverse_drift = other_best_ask - (1.0 - filled_price)\n"
-                "unwind_condition =\n"
+                "adverse_drift = (entry_price + other_best_ask) - (1.0 + entry_spread)\n"
+                "unwind_condition (elapsed ≥ 5s 宽限期后):\n"
                 "  (adverse_drift > e3_max_adverse_drift [0.025])\n"
                 "  OR (elapsed_sec ≥ 180s)\n"
-                "⇒ 撤销未成交腿 + 按买一价止损平仓 (status='UNWOUND')"
+                "⇒ 撤销未成交腿 + 按买方 VWAP 止损平仓 (status='UNWOUND')"
             ),
-            params_hint="默认逆向漂移容忍 e3_max_adverse_drift = 0.025 (2.5¢)",
+            params_hint="宽限期 5s | 默认逆向漂移容忍 0.025 (2.5¢) | 单边超时 180s",
             pitfalls_cn=[
-                "固定 1.02 阈值在宽点差盘口会反应过慢，相对点差漂移能更早止血。",
-                "平仓时要同时计入 Taker 手续费与买卖点差滑点。",
+                "刚成交瞬间的盘口撤单空窗期若无 5s 宽限极易误触发强平。",
+                "平仓时要同时计入 Taker 手续费与多档买单 VWAP 滑点。",
             ],
         ),
         MindmapNodeData(
@@ -510,10 +514,10 @@ def _build_strategy_nodes() -> list[MindmapNodeData]:
             ),
             formula_text=(
                 "实盘门禁 (仅计引擎一+二，全部 4 项同时为 True):\n"
-                "  1. 已结算样本        ≥ 30 笔\n"
-                "  2. 扣费净收益        > $0.00\n"
-                "  3. 引擎二 BSS 样本   ≥ 30 笔 且 BSS > 0.0%\n"
-                "  4. 最大回撤          < 12.0%"
+                "  1. settled_count        ≥ 30 笔\n"
+                "  2. min(realized, total) > $0.00\n"
+                "  3. engine2_bss_samples  ≥ 30 笔 且 BSS > 0.0%\n"
+                "  4. all_time_max_dd      < 12.0%"
             ),
             params_hint="默认关闭实盘 | 强行越过门禁切真钱需 2 步高危弹窗确认",
             pitfalls_cn=[
@@ -575,7 +579,7 @@ def _build_strategy_nodes() -> list[MindmapNodeData]:
         MindmapNodeData(
             node_id="r_queue",
             title="排队撮合防假象",
-            subtitle="绝不把触价当作必成交",
+            subtitle="queue_ahead + shares · 镜像买单 · 云端回放",
             category="风控 · 撮合还原",
             color=AMBER,
             parent_id="risk",
@@ -583,25 +587,26 @@ def _build_strategy_nodes() -> list[MindmapNodeData]:
             depth=2,
             summary_cn=(
                 "普通回测软件只要看到最新价触及挂单价就判定成交，这在实盘中是致命幻觉。"
-                "本终端在影子挂单瞬间记录该价位前方排队量 (`queue_ahead_shares`)，"
-                "只有当市场真实逐笔成交吃穿前方全部队列后，才模拟判定你的 Maker 订单成交。"
+                "本终端要求累计真实成交吃穿 `queue_ahead + shares`（前方队列与自身全部份额），"
+                "支持互补合约镜像 BUY 成交（`1 - p_comp == limit_price`），并在云端通过 Data API v2 历史逐笔回放还原排队进度。"
             ),
             formula_text=(
                 "挂单时: queue_ahead = book.resting_bid_size_at(limit_price)\n"
-                "逐笔 TradePrint (同价或穿价卖出):\n"
+                "真实成交推进 (主合约同价 SELL 或互补合约镜像 BUY 1-p_comp):\n"
                 "  queue_ahead -= trade.size\n"
-                "  if queue_ahead ≤ 0: trigger FILL_MAKER()"
+                "  if queue_ahead ≤ -shares: trigger FILL_MAKER()\n"
+                "云端回放: Data API v2 (created_at < ts < expires_at) 去重回放"
             ),
-            params_hint="队列进度与初始排队量均保存在 SQLite `orders` 表中可查",
+            params_hint="需消化 queue_ahead + shares | 支持互补镜像 BUY | 云端 Data API v2 回放",
             pitfalls_cn=[
-                "挂在拥挤的大单墙后面，排队时间可能远超 20 分钟 TTL 而自然过期。",
-                "真正的 Alpha 往往成交率偏低，而“挂上就秒成交”反而是危险的逆向选择信号！",
+                "只消化掉 queue_ahead 而不消化自身 shares，会在极薄成交下虚增 Maker 成交率。",
+                "真正的 Alpha 往往成交率偏低，“挂上就秒成交”反而是危险的逆向选择信号！",
             ],
         ),
         MindmapNodeData(
             node_id="r_gate",
             title="四项绿灯解锁真钱",
-            subtitle="用数据说话，拒绝情绪交易",
+            subtitle="min(已实现,总盈亏) > $0 · 全历史回撤 < 12%",
             category="风控 · 实盘解锁",
             color=AMBER,
             parent_id="risk",
@@ -610,17 +615,44 @@ def _build_strategy_nodes() -> list[MindmapNodeData]:
             summary_cn=(
                 "只有当【验真与门禁】页顶部的四项核心 KPI 全部亮起绿灯（仅统计引擎一+二实盘候选策略），"
                 "且本地 Windows DPAPI 私钥保险箱已完成鉴权测试时，系统才建议切换到小额实盘试水。"
+                "净收益采用保守下限 `min(realized, total)`，回撤考核全历史峰值最大回撤 `all_time_max_dd`。"
             ),
             formula_text=(
                 "1. settled_count        ≥ 30 笔\n"
-                "2. net_pnl_usd          > $0.00  (扣除全部真实手续费)\n"
-                "3. engine2_bss_samples  ≥ 30 笔  且 engine2_bss_pct > 0.0%\n"
-                "4. max_drawdown_pct     < 12.0%  (风险可控)"
+                "2. min(realized, total) > $0.00  (已实现与总盈亏须同正)\n"
+                "3. engine2_bss_samples  ≥ 30 笔  且 BSS > 0.0%\n"
+                "4. all_time_max_dd      < 12.0%  (全历史峰值最大回撤)"
             ),
             params_hint="切换实盘需经过：警告弹窗 + 手动输入 LIVE 双重确认",
             pitfalls_cn=[
                 "引擎三独立 $100 沙盒盈亏不计入门禁，避免做市假象掩盖方向性策略缺陷。",
-                "任何时候都可以一键【切回影子模拟】退守安全区。",
+                "仅看浮盈或仅看已实现都可能误判，min(realized, total) 可彻底杜绝账面美化。",
+            ],
+        ),
+        MindmapNodeData(
+            node_id="r_cloud",
+            title="☁️ GitHub 云端统一账本",
+            subtitle="cloud-state 单写 · API v2 回放 · 只读同步",
+            category="风控 · 云端托管",
+            color=CYAN,
+            parent_id="risk",
+            side="RIGHT",
+            depth=2,
+            summary_cn=(
+                "支持由 GitHub Actions 定时运行无头 V2 影子终端（自动禁用引擎三与 Proxy），"
+                "作为唯一写入方将 SQLite 账本与状态摘要原子发布到 `cloud-state` Release（含 SHA-256 校验），"
+                "彻底避免本机与云端同时记账导致分叉。本机开启同步后自动进入只读看盘模式。"
+            ),
+            formula_text=(
+                "单写架构: GitHub Actions (single-writer) -> Release `cloud-state`\n"
+                "成交流回放: Data API v2 历史逐笔去重回放 (推进队列/结算)\n"
+                "本机同步: 每 120s 拉取快照并只读锁定下单/撤单/风控参数\n"
+                "急停解锁: Actions `Run workflow` 勾选 `unlock_kill_switch=true`"
+            ),
+            params_hint="Release Tag: cloud-state | 同步间隔 120s | 云端禁用引擎三 | 零私钥上云",
+            pitfalls_cn=[
+                "云端统一账本只跑影子模拟盘，绝不上传 DPAPI 私钥或开启实盘模式。",
+                "触发云端日内熔断或急停后，请在 GitHub Actions 手动传入 unlock_kill_switch=true 重锚解锁。",
             ],
         ),
     ]
@@ -1036,10 +1068,10 @@ class StrategyMindmapWidget(QWidget):
         }
 
         branch_groups = [
-            ("e1", "LEFT", -210.0),
-            ("e3", "LEFT", 210.0),
-            ("e2", "RIGHT", -210.0),
-            ("risk", "RIGHT", 210.0),
+            ("e1", "LEFT", -220.0),
+            ("e3", "LEFT", 220.0),
+            ("e2", "RIGHT", -225.0),
+            ("risk", "RIGHT", 225.0),
         ]
 
         leaf_step_y = 76.0

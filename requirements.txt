@@ -8,3 +8,4 @@ socksio>=1.0
 tzdata>=2024.1
 cryptography>=42.0
 py-clob-client>=0.34.6,<1
+eth-account>=0.13

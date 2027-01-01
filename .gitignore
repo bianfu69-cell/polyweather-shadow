@@ -6,7 +6,9 @@ __pycache__/
 
 # Secrets & local encrypted vault (NEVER commit!)
 data/vault.enc
+data/vault.key
 *.enc
+*.key
 .env
 .env.*
 
@@ -23,6 +25,9 @@ data/ui_check.svg
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+backups/
+cloud_tmp/
 *.lock
 *.log
 *.tmp

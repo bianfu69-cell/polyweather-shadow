@@ -23,7 +23,7 @@ from polyweather.config import (
 )
 from polyweather.data_feeds.clob_rest import http_get_json
 from polyweather.data_feeds.metar_client import _parse_obs_epoch, c_to_f, parse_metar_temp_c
-from polyweather.data_feeds.station_meta import is_us_icao
+from polyweather.data_feeds.station_meta import STATION_META_BY_ICAO, is_us_icao
 
 _CACHE_LOCK = threading.Lock()
 # Cache entries store (stored_at_mono, ttl_with_jitter_sec, payload)
@@ -287,6 +287,17 @@ def _convert_nws_temp(val: float, from_unit: str, target_unit: str) -> float:
     return val
 
 
+def _resolve_nws_local_today(icao: str, fallback_tz: dt.tzinfo | None = None) -> dt.date:
+    meta = STATION_META_BY_ICAO.get((icao or "").strip().upper())
+    if meta and meta.iana_tz:
+        try:
+            return dt.datetime.now(ZoneInfo(meta.iana_tz)).date()
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    tz = fallback_tz if fallback_tz is not None else dt.timezone.utc
+    return dt.datetime.now(tz).date()
+
+
 def fetch_nws_forecast(
     icao: str,
     lat: float,
@@ -337,6 +348,7 @@ def fetch_nws_forecast(
         if hr_data:
             periods = (hr_data.get("properties") or {}).get("periods") or []
             day_samples: list[tuple[float, str]] = []
+            sample_tz: dt.tzinfo | None = None
             for period in periods:
                 if not isinstance(period, dict):
                     continue
@@ -347,6 +359,8 @@ def fetch_nws_forecast(
                     p_dt = dt.datetime.fromisoformat(start_raw)
                 except ValueError:
                     continue
+                if sample_tz is None and p_dt.tzinfo is not None:
+                    sample_tz = p_dt.tzinfo
                 if p_dt.date() != target_date:
                     continue
                 raw_temp = period.get("temperature")
@@ -360,6 +374,12 @@ def fetch_nws_forecast(
                 conv = _convert_nws_temp(temp_val, p_unit, unit_norm)
                 desc = str(period.get("shortForecast") or "").strip()
                 day_samples.append((conv, desc))
+            local_today = _resolve_nws_local_today(icao, fallback_tz=sample_tz)
+            if target_date == local_today:
+                if len(day_samples) >= 18:
+                    chosen = min(day_samples, key=lambda x: x[0]) if want_low else max(day_samples, key=lambda x: x[0])
+                    return round(chosen[0], 2), chosen[1]
+                return None, ""
             if day_samples:
                 chosen = min(day_samples, key=lambda x: x[0]) if want_low else max(day_samples, key=lambda x: x[0])
                 return round(chosen[0], 2), chosen[1]
@@ -369,6 +389,7 @@ def fetch_nws_forecast(
         fc_data = _fetch_nws_payload(forecast_url)
         if fc_data:
             want_daytime = not want_low
+            expected_date = (target_date - dt.timedelta(days=1)) if want_low else target_date
             periods = (fc_data.get("properties") or {}).get("periods") or []
             for period in periods:
                 if not isinstance(period, dict):
@@ -379,10 +400,10 @@ def fetch_nws_forecast(
                 try:
                     p_date = dt.datetime.fromisoformat(start_raw).date()
                 except ValueError:
-                    if not start_raw.startswith(target_date.isoformat()):
+                    if not start_raw.startswith(expected_date.isoformat()):
                         continue
-                    p_date = target_date
-                if p_date != target_date:
+                    p_date = expected_date
+                if p_date != expected_date:
                     continue
                 if bool(period.get("isDaytime", True)) != want_daytime:
                     continue
@@ -496,7 +517,6 @@ def compute_station_bias(
         station_tz = dt.timezone(dt.timedelta(seconds=int(utc_offset_sec)))
 
     obs_date = target_obs_date if target_obs_date is not None else local_today
-    diffs_all: list[float] = []
     diffs_window: list[float] = []
     mode = str(temp_mode).upper()
     seen_epochs: set[int] = set()
@@ -527,22 +547,22 @@ def compute_station_bias(
         if abs(diff) > outlier_limit:
             continue
 
-        diffs_all.append(diff)
         hr = obs_local.hour
         if mode == "LOW" and (hr <= 8 or hr >= 22):
             diffs_window.append(diff)
         elif mode != "LOW" and 11 <= hr <= 18:
             diffs_window.append(diff)
 
-    live_diffs = diffs_window if len(diffs_window) >= 4 else diffs_all
+    live_diffs = diffs_window
     sample_count = len(live_diffs)
-    raw_live_bias = (sum(live_diffs) / sample_count) if sample_count > 0 else 0.0
+    has_live_bias = sample_count >= 4
+    raw_live_bias = (sum(live_diffs) / sample_count) if has_live_bias else 0.0
 
     clean_priors = [float(b) for b in (prior_biases or []) if abs(float(b)) <= outlier_limit]
-    if sample_count > 0 and clean_priors:
+    if has_live_bias and clean_priors:
         prior_mean = sum(clean_priors) / len(clean_priors)
         raw_blended = 0.65 * raw_live_bias + 0.35 * prior_mean
-    elif sample_count > 0:
+    elif has_live_bias:
         raw_blended = raw_live_bias
     elif clean_priors:
         raw_blended = sum(clean_priors) / len(clean_priors)

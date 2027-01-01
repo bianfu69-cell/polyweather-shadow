@@ -6,6 +6,7 @@ import calendar
 import datetime as dt
 import math
 import re
+import time
 import urllib.parse
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -31,7 +32,7 @@ _NON_ICAO_ACRONYMS: frozenset[str] = frozenset(
         "EDST", "TIME", "TEMP", "INFO", "NOTE", "AUTO", "CORR", "DATA", "TEST",
     }
 )
-_BATCH_ICAO_CHUNK = 10
+_BATCH_ICAO_CHUNK = 3
 
 
 def round_half_up(x: float) -> int:
@@ -100,7 +101,7 @@ def fetch_metar_batch(
     hours: int = 48,
     date_utc: str | None = None,
 ) -> dict[str, list[dict[str, Any]] | None]:
-    """Fetch METAR JSON observations in chunks of 10 ICAOs.
+    """Fetch METAR JSON observations in chunks of 3 ICAOs with retries and truncation splitting.
 
     Returns {ICAO: list[dict]} on success ([] on HTTP 204/no obs), or {ICAO: None} if that chunk failed.
     """
@@ -110,8 +111,9 @@ def fetch_metar_batch(
         return out
 
     safe_hours = max(1, int(hours))
-    for i in range(0, len(unique_icaos), _BATCH_ICAO_CHUNK):
-        chunk = unique_icaos[i : i + _BATCH_ICAO_CHUNK]
+    retry_backoffs = (0.6, 1.2)
+
+    def _fetch_chunk(chunk: list[str]) -> dict[str, list[dict[str, Any]] | None]:
         params: dict[str, Any] = {
             "ids": ",".join(chunk),
             "hours": safe_hours,
@@ -120,24 +122,43 @@ def fetch_metar_batch(
         if date_utc:
             params["date"] = str(date_utc).strip()
         url = f"{AWC_METAR_URL}?{urllib.parse.urlencode(params)}"
-        try:
-            data = http_get_json(url, timeout=12.0)
-        except Exception:
-            for code in chunk:
-                out[code] = None
-            continue
 
-        for code in chunk:
-            out[code] = []
+        data: Any = None
+        succeeded = False
+        for attempt in range(len(retry_backoffs) + 1):
+            try:
+                data = http_get_json(url, timeout=12.0)
+                succeeded = True
+                break
+            except Exception:
+                if attempt < len(retry_backoffs):
+                    time.sleep(retry_backoffs[attempt])
+
+        if not succeeded:
+            return {code: None for code in chunk}
+
+        if isinstance(data, list) and len(data) >= 400 and len(chunk) > 1:
+            mid = len(chunk) // 2
+            split_out: dict[str, list[dict[str, Any]] | None] = {}
+            split_out.update(_fetch_chunk(chunk[:mid]))
+            split_out.update(_fetch_chunk(chunk[mid:]))
+            return split_out
+
+        chunk_out: dict[str, list[dict[str, Any]] | None] = {code: [] for code in chunk}
         if isinstance(data, list):
             for row in data:
                 if not isinstance(row, dict):
                     continue
                 station = str(row.get("icaoId") or "").strip().upper()
-                if station in out and out[station] is not None:
-                    out[station].append(row)
+                if station in chunk_out and chunk_out[station] is not None:
+                    chunk_out[station].append(row)
                 elif len(chunk) == 1 and not station:
-                    out[chunk[0]].append(row)  # type: ignore[union-attr]
+                    chunk_out[chunk[0]].append(row)  # type: ignore[union-attr]
+        return chunk_out
+
+    for i in range(0, len(unique_icaos), _BATCH_ICAO_CHUNK):
+        chunk = unique_icaos[i : i + _BATCH_ICAO_CHUNK]
+        out.update(_fetch_chunk(chunk))
     return out
 
 

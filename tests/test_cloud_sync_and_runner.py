@@ -682,3 +682,201 @@ def test_p0_orchestrator_live_exclusion_proxy_clear_and_readonly_ui(
         win.quit_application()
         app.processEvents()
         db.close()
+
+
+def test_p0_future_not_blocked_at_48_58_and_expires_cap_and_metar_400_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polyweather.core.strategies import compute_e2_toxic_cutoff_utc, generate_signals
+    from polyweather.data_feeds import gamma_client, metar_client
+
+    # 1) :48-:58 MUST NOT block FUTURE events
+    ev = WeatherEventData(
+        event_id="ev-fut",
+        slug="highest-temperature-in-paris-on-january-1-2027",
+        title="Highest temperature in Paris on January 1?",
+        city="Paris",
+        temp_mode="HIGH",
+        target_date="2027-01-01",
+        unit="C",
+        icao="LFPB",
+        is_metar_official=True,
+        lat=48.97,
+        lon=2.44,
+        utc_offset_sec=3600,
+        volume_24h=8000.0,
+        end_date="2027-01-01T00:00:00Z",
+        url="https://polymarket.com",
+        tz_name="Europe/Paris",
+        tz_resolved=True,
+        calibrated=True,
+        healthy_models=3,
+        ensemble_count=122,
+        metar=MetarSummary(
+            icao="LFPB",
+            is_official=True,
+            target_date="2027-01-01",
+            local_now_str="2026-12-31 19:52",
+            utc_offset_sec=3600,
+            obs_count_today=0,
+            day_status="FUTURE",
+        ),
+        buckets=[
+            BucketData(
+                market_id="m1",
+                condition_id="0xc1",
+                question="10C?",
+                label="10°C",
+                low=9.5,
+                high=10.5,
+                unit="C",
+                yes_token_id="Y1",
+                no_token_id="N1",
+                order_min_size=5.0,
+                fees_enabled=True,
+                neg_risk=True,
+                tick_size=0.01,
+                p_ens=0.42,
+                p_market=0.28,
+                p_cal=0.38,
+            )
+        ],
+    )
+    now_ms = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000)
+    books = {
+        "Y1": OrderBookSnapshot("Y1", bids=[L2Level(0.26, 100.0)], asks=[L2Level(0.30, 100.0)], timestamp_ms=now_ms, tick_size=0.01),
+        "N1": OrderBookSnapshot("N1", bids=[L2Level(0.70, 100.0)], asks=[L2Level(0.74, 100.0)], timestamp_ms=now_ms, tick_size=0.01),
+    }
+    cfg = RiskConfig(engine1_enabled=False, engine2_enabled=True, engine3_sandbox_enabled=False)
+    sigs = generate_signals([ev], books, cfg)
+    assert len(sigs) == 1
+    assert sigs[0].side == "YES"
+    assert sigs[0].expires_cap_iso == compute_e2_toxic_cutoff_utc(ev)
+    assert "2027-01-01T08:00:00+00:00" == sigs[0].expires_cap_iso  # 09:00 CET = 08:00 UTC
+
+    # 2) New Year Dec 31 -> Jan 1 rollover parsing without explicit year
+    d = gamma_client.parse_target_date_from_event(
+        {"title": "Highest temperature in Paris on January 1?", "slug": "highest-temperature-in-paris-on-january-1", "endDate": "2027-01-01T23:59:59Z"}
+    )
+    assert d == dt.date(2027, 1, 1)
+
+    # 3) AWC 400-row batch cap triggers recursive split
+    calls: list[list[str]] = []
+
+    def _fake_awc(url: str, timeout: float = 10.0):
+        import urllib.parse
+
+        ids_part = urllib.parse.unquote(url.split("ids=")[1].split("&")[0]).split(",")
+        calls.append(ids_part)
+        if len(ids_part) > 1:
+            return [{"icaoId": ids_part[0], "rawOb": "METAR"} for _ in range(400)]
+        return [{"icaoId": ids_part[0], "rawOb": f"METAR {ids_part[0]}"}]
+
+    monkeypatch.setattr(metar_client, "http_get_json", _fake_awc)
+    res = metar_client.fetch_metar_batch(["KLGA", "KORD", "KMIA"], hours=48)
+    assert len(calls) >= 3  # split down to single stations
+    assert all(res[ic] is not None and len(res[ic]) == 1 for ic in ("KLGA", "KORD", "KMIA"))
+
+
+def test_p0_runner_failed_cids_skip_expire_and_closed_open_order_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_file = tmp_path / "fail_cid.db"
+    out_dir = tmp_path / "out"
+    old_created = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)
+    old_exp = old_created + dt.timedelta(minutes=30)
+
+    db = TerminalDB(db_file)
+    for oid, cid, tok in (("O-FAIL", "0xfailed", "Y-F"), ("O-CLOSED", "0xclosed", "Y-C")):
+        db.insert_order(
+            {
+                "order_id": oid,
+                "created_at": old_created.isoformat(timespec="seconds"),
+                "updated_at": old_created.isoformat(timespec="seconds"),
+                "engine": ENGINE_WEATHER_MAKER,
+                "mode": "SHADOW",
+                "order_type": "MAKER",
+                "event_slug": f"ev-{oid}",
+                "event_title": f"Ev {oid}",
+                "city": "Paris",
+                "condition_id": cid,
+                "market_id": f"m-{oid}",
+                "bucket_label": "10C",
+                "token_id": tok,
+                "side": "YES",
+                "limit_price": 0.40,
+                "shares": 10.0,
+                "queue_ahead_shares": 0.0,
+                "queue_initial_shares": 0.0,
+                "est_fee_usd": 0.0,
+                "reserved_usd": 4.0,
+                "status": "OPEN_ORDER",
+                "fill_price": None,
+                "fill_fee_usd": 0.0,
+                "pair_group_id": "",
+                "p_model": 0.55,
+                "p_market": 0.45,
+                "reason_cn": "test",
+                "ttl_sec": 1800,
+                "expires_at": old_exp.isoformat(timespec="seconds"),
+                "complement_token_id": "",
+                "tick_size": 0.01,
+                "entry_spread": 0.02,
+            }
+        )
+    db.set_cash_usd(92.0)
+    db.close()
+
+    def _fake_trades(cid, limit=500, max_pages=3, since_ms=0, raise_on_error=False):
+        if cid == "0xfailed":
+            raise RuntimeError("Data API 503")
+        return []
+
+    monkeypatch.setattr(cloud_runner, "fetch_market_trades_v2", _fake_trades)
+    monkeypatch.setattr(
+        cloud_runner,
+        "fetch_market_resolution",
+        lambda cid: {"closed": True, "winning_outcome": "NO"} if cid == "0xclosed" else None,
+    )
+    monkeypatch.setattr(cloud_runner, "fetch_active_weather_events", lambda limit=50, pages=6: [])
+    monkeypatch.setattr(cloud_runner, "fetch_orderbooks_parallel", lambda toks, max_workers=20: {})
+
+    st = cloud_runner.run_cloud_cycle(db_file, out_dir, run_id="fail-cid-test")
+    assert any("trades fetch err" in w for w in st["cycle_stats"]["warnings"])
+
+    chk = TerminalDB(db_file)
+    try:
+        o_fail = [o for o in chk.get_orders(limit=10) if o["order_id"] == "O-FAIL"][0]
+        o_closed = [o for o in chk.get_orders(limit=10) if o["order_id"] == "O-CLOSED"][0]
+        # O-FAIL MUST stay OPEN_ORDER so next run can replay its trades!
+        assert o_fail["status"] == "OPEN_ORDER"
+        # O-CLOSED MUST be cancelled cleanly in Step 2!
+        assert o_closed["status"] == "CANCELLED"
+    finally:
+        chk.close()
+
+
+def test_p1_download_cloud_db_rejects_bad_header_and_preserves_existing_dst(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    existing_dst = tmp_path / "existing.db"
+    existing_dst.write_bytes(b"KEEP-ME-INTACT")
+
+    class _FakeResp:
+        status_code = 200
+        def raise_for_status(self): pass
+        def iter_bytes(self, chunk_size=65536):
+            yield b"NOT-SQLITE-HEADER" * 20
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+
+    class _FakeClient:
+        def stream(self, method, url): return _FakeResp()
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+
+    monkeypatch.setattr(sync_client, "_make_client", lambda proxy_url="", timeout=60.0: _FakeClient())
+    ok, err, _sha = sync_client.download_cloud_db("octocat/polyweather-cloud", existing_dst)
+    assert ok is False and "SQLite" in err
+    # Pre-existing dst MUST NOT be deleted on failed download!
+    assert existing_dst.exists() and existing_dst.read_bytes() == b"KEEP-ME-INTACT"

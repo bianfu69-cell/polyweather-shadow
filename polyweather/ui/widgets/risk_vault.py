@@ -626,6 +626,7 @@ class RiskVaultWidget(QWidget):
         self._cloud_readonly = ro
         self._cloud_ro_banner.setVisible(ro)
 
+        cloud_tip = "云端统一账本只读模式：风控参数与策略开关由 GitHub 云端统一托管"
         for w in (
             self._sp_bankroll,
             self._sp_min_usd,
@@ -644,15 +645,25 @@ class RiskVaultWidget(QWidget):
             self._btn_reset_shadow,
         ):
             w.setEnabled(not ro)
+            w.setToolTip(cloud_tip if ro else "")
 
         is_live = self._cfg.trading_mode == "LIVE"
         self._btn_go_live.setEnabled((not ro) and (not is_live))
+        self._btn_go_live.setToolTip(
+            "云端统一账本只读模式：禁止在本地切换实盘交易" if ro else ""
+        )
         self._btn_reset_kill.setEnabled((not ro) and bool(self._cfg.kill_switch_tripped))
+        self._btn_reset_kill.setToolTip(
+            "云端统一账本只读模式：请前往 GitHub Actions 勾选 unlock_kill_switch 解除云端急停"
+            if ro
+            else ""
+        )
 
         self._ed_proxy.setEnabled(True)
         self._chk_tray.setEnabled(True)
         self._chk_notify.setEnabled(True)
         self._btn_save_cfg.setEnabled(True)
+        self._btn_save_cfg.setText("保存本机设置" if ro else "保存并生效")
 
     def _on_save_cloud_sync(self) -> None:
         self.cloud_sync_saved.emit(
@@ -691,6 +702,9 @@ class RiskVaultWidget(QWidget):
                 "border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
             )
         self._btn_go_live.setEnabled((not self._cloud_readonly) and (not is_live))
+        self._btn_go_live.setToolTip(
+            "云端统一账本只读模式：禁止在本地切换实盘交易" if self._cloud_readonly else ""
+        )
         self._btn_go_shadow.setEnabled(is_live)
 
         if self._cfg.kill_switch_tripped:
@@ -698,10 +712,20 @@ class RiskVaultWidget(QWidget):
             self._kill_status_lbl.setText(f"⛔ 急停已锁定：{rsn}")
             self._kill_status_lbl.setStyleSheet(f"color: {RED}; font-size: 11.5px; font-weight: 700; border: none;")
             self._btn_reset_kill.setEnabled(not self._cloud_readonly)
+            self._btn_reset_kill.setToolTip(
+                "云端统一账本只读模式：请前往 GitHub Actions 勾选 unlock_kill_switch 解除云端急停"
+                if self._cloud_readonly
+                else ""
+            )
         else:
             self._kill_status_lbl.setText("急停开关状态：正常（未触发）")
             self._kill_status_lbl.setStyleSheet(f"color: {GREEN}; font-size: 11.5px; font-weight: 600; border: none;")
             self._btn_reset_kill.setEnabled(False)
+            self._btn_reset_kill.setToolTip(
+                "云端统一账本只读模式：请前往 GitHub Actions 勾选 unlock_kill_switch 解除云端急停"
+                if self._cloud_readonly
+                else ""
+            )
 
         if gate is None:
             self._gate_summary_lbl.setText("通关门禁状态：正在统计...")

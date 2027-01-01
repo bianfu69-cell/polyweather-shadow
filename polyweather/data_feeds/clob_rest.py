@@ -392,6 +392,37 @@ def fetch_market_resolution(condition_id: str, timeout: float = 7.0) -> dict[str
     return None
 
 
+def _parse_retry_after_sec(exc: httpx.HTTPStatusError, fallback: float) -> float:
+    raw = exc.response.headers.get("Retry-After") if exc.response is not None else None
+    if raw:
+        try:
+            return max(0.5, min(30.0, float(raw.strip())))
+        except ValueError:
+            pass
+    return fallback
+
+
+def _fetch_trades_page_with_retry(url: str, timeout: float) -> Any:
+    backoffs = (1.0, 2.0)
+    for attempt in range(len(backoffs) + 1):
+        try:
+            return http_get_json(url, timeout=timeout)
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            if attempt < len(backoffs) and code == 429:
+                time.sleep(_parse_retry_after_sec(exc, backoffs[attempt]))
+                continue
+            if attempt < len(backoffs) and 500 <= code < 600:
+                time.sleep(backoffs[attempt])
+                continue
+            raise
+        except httpx.TimeoutException:
+            if attempt < len(backoffs):
+                time.sleep(backoffs[attempt])
+                continue
+            raise
+
+
 def fetch_market_trades_v2(
     condition_id: str,
     limit: int = 500,
@@ -421,9 +452,9 @@ def fetch_market_trades_v2(
         if cursor:
             url += f"&cursor={urllib.parse.quote(cursor)}"
         try:
-            payload = http_get_json(url, timeout=timeout)
+            payload = _fetch_trades_page_with_retry(url, timeout=timeout)
         except Exception:
-            if raise_on_error:
+            if pages == 0 and raise_on_error:
                 raise
             break
 
@@ -435,8 +466,12 @@ def fetch_market_trades_v2(
             rows = raw_rows if isinstance(raw_rows, list) else []
             pag = payload.get("pagination")
             if isinstance(pag, dict):
-                has_more = bool(pag.get("has_more") or pag.get("hasMore"))
                 next_cursor = str(pag.get("next_cursor") or pag.get("nextCursor") or "").strip()
+                has_more = (
+                    bool(pag["has_more"])
+                    if "has_more" in pag
+                    else (bool(pag["hasMore"]) if "hasMore" in pag else bool(next_cursor))
+                )
         elif isinstance(payload, list):
             rows = payload
         else:

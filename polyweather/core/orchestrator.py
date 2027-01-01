@@ -97,6 +97,55 @@ def _station_tz(ev: WeatherEventData) -> dt.tzinfo:
     return dt.timezone(dt.timedelta(seconds=int(ev.utc_offset_sec)))
 
 
+def _select_balanced_events(
+    events: list[WeatherEventData],
+    *,
+    max_total: int = 30,
+    current_cap: int = 15,
+    now_utc: dt.datetime | None = None,
+) -> list[WeatherEventData]:
+    """Select up to `max_total` events, balancing current/past (up to `current_cap`,
+    preferring official METAR stations) with future events and filling leftovers by 24h volume.
+    """
+    if len(events) <= max_total:
+        return sorted(events, key=lambda e: float(e.volume_24h or 0.0), reverse=True)
+
+    ref_now = now_utc or dt.datetime.now(dt.timezone.utc)
+    current_or_past: list[WeatherEventData] = []
+    future: list[WeatherEventData] = []
+
+    for ev in events:
+        td = _parse_date(ev.target_date)
+        local_today = ref_now.astimezone(_station_tz(ev)).date()
+        if td is not None and td <= local_today:
+            current_or_past.append(ev)
+        else:
+            future.append(ev)
+
+    current_or_past.sort(
+        key=lambda e: (1 if e.is_metar_official else 0, float(e.volume_24h or 0.0)),
+        reverse=True,
+    )
+    future.sort(key=lambda e: float(e.volume_24h or 0.0), reverse=True)
+
+    picked_current = current_or_past[:current_cap]
+    rem_for_future = max(0, max_total - len(picked_current))
+    picked_future = future[:rem_for_future]
+
+    selected = picked_current + picked_future
+    if len(selected) < max_total:
+        selected_ids = {id(e) for e in selected}
+        leftovers = sorted(
+            (e for e in events if id(e) not in selected_ids),
+            key=lambda e: float(e.volume_24h or 0.0),
+            reverse=True,
+        )
+        selected.extend(leftovers[: max_total - len(selected)])
+
+    selected.sort(key=lambda e: float(e.volume_24h or 0.0), reverse=True)
+    return selected
+
+
 def _call_summarize_metar(
     *,
     icao: str,
@@ -261,6 +310,7 @@ class TerminalOrchestrator(QObject):
         self._strategy_running: bool = False
         self._cloud_syncing: bool = False
         self._cloud_sync_gen: int = 0
+        self._cloud_sync_cancel = threading.Event()
         self._live_inflight: set[str] = set()
 
         self._last_book_emit_by_tok: dict[str, float] = {}
@@ -355,6 +405,8 @@ class TerminalOrchestrator(QObject):
                 self.local_prefs.desktop_notifications = bool(self.cfg.desktop_notifications)
             self._cloud_sync_gen += 1
             self._cloud_syncing = False
+            self._cloud_sync_cancel.set()
+            self._cloud_sync_cancel = threading.Event()
             save_local_prefs(self.local_prefs, self._local_prefs_path)
             interval_ms = max(30, int(self.local_prefs.cloud_sync_interval_sec)) * 1000
             active = self.is_cloud_sync_active()
@@ -414,6 +466,8 @@ class TerminalOrchestrator(QObject):
 
     def sync_from_cloud_now(self, force: bool = False) -> None:
         with self._state_lock:
+            if self._stop_event.is_set():
+                return
             if not self.is_cloud_sync_active():
                 self.cloud_sync_status.emit("OFF", "未启用云端同步")
                 return
@@ -421,6 +475,7 @@ class TerminalOrchestrator(QObject):
                 return
             self._cloud_syncing = True
             gen = self._cloud_sync_gen
+            cancel_event = self._cloud_sync_cancel
             prefs_copy = LocalPrefs.from_dict(self.local_prefs.to_dict())
             eff_proxy = str(self.local_prefs.proxy_url or "").strip()
 
@@ -431,6 +486,7 @@ class TerminalOrchestrator(QObject):
                 return (
                     self.is_cloud_sync_active()
                     and self._cloud_sync_gen == gen
+                    and not cancel_event.is_set()
                     and not self._stop_event.is_set()
                 )
 
@@ -442,6 +498,8 @@ class TerminalOrchestrator(QObject):
                 cfg_overlay=self._apply_local_prefs_to_cfg,
             )
             with self._state_lock:
+                if not _should_apply():
+                    raise RuntimeError("云端同步状态已变更，跳过过期快照")
                 self.cfg = new_cfg
 
         def _worker() -> None:
@@ -455,7 +513,7 @@ class TerminalOrchestrator(QObject):
                     persist_prefs=False,
                     should_apply=_should_apply,
                     apply_fn=_apply_snapshot,
-                    stop_event=self._stop_event,
+                    stop_event=cancel_event,
                     retries=2,
                 )
                 with self._state_lock:
@@ -509,9 +567,18 @@ class TerminalOrchestrator(QObject):
                         if b.no_token_id:
                             primary_tokens.append(b.no_token_id)
             exposure_tokens = self._active_exposure_tokens()
+            missing_tokens = [
+                tok for tok in exposure_tokens if self.book_store.get_book(tok) is None
+            ]
+            if missing_tokens and not self._stop_event.is_set():
+                rest_books = fetch_orderbooks_parallel(missing_tokens, max_workers=10)
+                for snap in rest_books.values():
+                    self.book_store.set_snapshot(snap)
+                    self.broker.update_book_cache_only(snap)
             sub_tokens = list(dict.fromkeys(primary_tokens + exposure_tokens))
             if sub_tokens:
                 self.ws_worker.set_tokens(sub_tokens)
+            self._emit_account_and_gate(force=True)
         except Exception:
             pass
 
@@ -544,6 +611,8 @@ class TerminalOrchestrator(QObject):
         if self._running:
             return
         self._stop_event.clear()
+        with self._state_lock:
+            self._cloud_sync_cancel = threading.Event()
         self._running = True
         self._last_wall_ts = time.time()
         self._last_mono_ts = time.monotonic()
@@ -596,10 +665,15 @@ class TerminalOrchestrator(QObject):
         self.refresh_now()
 
     def stop(self) -> None:
+        self._stop_event.set()
+        with self._state_lock:
+            self._cloud_sync_gen += 1
+            self._cloud_syncing = False
+            self._cloud_sync_cancel.set()
         if not self._running:
+            self._broker_exec.shutdown(wait=True, cancel_futures=True)
             return
         self._running = False
-        self._stop_event.set()
         for t in (
             self._strategy_timer,
             self._gamma_timer,
@@ -613,7 +687,7 @@ class TerminalOrchestrator(QObject):
         self.ws_worker.stop()
         self.ws_worker.wait(5000)
 
-        self._broker_exec.shutdown(wait=False, cancel_futures=True)
+        self._broker_exec.shutdown(wait=True, cancel_futures=True)
         with self._workers_lock:
             workers = list(self._workers)
         deadline = time.monotonic() + 2.5
@@ -713,7 +787,10 @@ class TerminalOrchestrator(QObject):
         if self.cfg.desktop_notifications:
             self.notification.emit("PolyWeather 全局急停", reason)
 
-        has_vault = bool(self.vault.load_credentials())
+        try:
+            has_vault = bool(self.vault.load_credentials())
+        except Exception:
+            has_vault = False
         if has_vault or self.cfg.trading_mode == "LIVE":
             def _cancel_live_all() -> None:
                 try:
@@ -904,6 +981,23 @@ class TerminalOrchestrator(QObject):
                 self.broker.update_book_cache_only(book)
 
         now = time.monotonic()
+        if (
+            book is not None
+            and not self._stop_event.is_set()
+            and self.broker.has_open_position_token(token_id)
+        ):
+            with self._state_lock:
+                should_emit_acct = (now - self._last_account_emit) >= 1.5
+            if should_emit_acct:
+                try:
+                    self._broker_exec.submit(
+                        lambda: None
+                        if self._stop_event.is_set()
+                        else self._emit_account_and_gate(force=False)
+                    )
+                except RuntimeError:
+                    pass
+
         with self._state_lock:
             last = self._last_book_emit_by_tok.get(token_id, 0.0)
             if now - last >= 0.25:
@@ -1113,7 +1207,7 @@ class TerminalOrchestrator(QObject):
                 if self._stop_event.is_set():
                     return
                 self.feed_status.emit("正在拉取 Polymarket 活跃气象事件...")
-                events = fetch_active_weather_events(limit=50, pages=2)
+                events = fetch_active_weather_events(limit=50, pages=6)
                 if not events:
                     gamma_err = get_last_gamma_error() or get_last_network_error()
                     if gamma_err:
@@ -1122,8 +1216,12 @@ class TerminalOrchestrator(QObject):
                         self.feed_status.emit("未获取到活跃气象事件，请检查网络或代理设置")
                     return
 
-                events.sort(key=lambda e: float(e.volume_24h or 0.0), reverse=True)
-                primary_events = events[:18]
+                primary_events = _select_balanced_events(
+                    events,
+                    max_total=30,
+                    current_cap=15,
+                    now_utc=dt.datetime.now(dt.timezone.utc),
+                )
 
                 with self._state_lock:
                     prev_by_id = {ev.event_id: ev for ev in self._events}
@@ -1275,27 +1373,28 @@ class TerminalOrchestrator(QObject):
                             if prev_ev is not None and prev_ev.metar is not None:
                                 ev.metar = copy.deepcopy(prev_ev.metar)
 
-                    if icao and metar_rows and hourly_json is not None:
+                    if icao:
                         priors = self.db.get_prior_biases(
                             icao, ev.temp_mode, local_today.isoformat(), limit=14, unit="C"
                         )
-                        applied_c, raw_c, n_samples = _call_compute_station_bias(
-                            metar_rows=metar_rows,
-                            hourly_utc=hourly_json,
-                            utc_offset_sec=ev.utc_offset_sec,
-                            local_today=local_today,
-                            temp_mode=ev.temp_mode,
-                            prior_biases=priors,
-                            tz_name=ev.tz_name,
-                            fetch_window_start_utc=fetch_window_start_utc,
-                        )
-                        if n_samples >= 3 and not self.is_cloud_sync_active():
-                            self.db.save_bias(
-                                icao, local_today.isoformat(), ev.temp_mode, raw_c, n_samples, unit="C"
+                        if priors or (metar_rows and hourly_json is not None):
+                            applied_c, raw_c, n_samples = _call_compute_station_bias(
+                                metar_rows=metar_rows or [],
+                                hourly_utc=hourly_json,
+                                utc_offset_sec=ev.utc_offset_sec,
+                                local_today=local_today,
+                                temp_mode=ev.temp_mode,
+                                prior_biases=priors,
+                                tz_name=ev.tz_name,
+                                fetch_window_start_utc=fetch_window_start_utc,
                             )
-                        scale = 1.8 if ev.unit.upper() == "F" else 1.0
-                        ev.applied_bias = round(applied_c * scale, 3)
-                        ev.raw_bias = round(raw_c * scale, 3)
+                            if n_samples >= 4 and not self.is_cloud_sync_active():
+                                self.db.save_bias(
+                                    icao, local_today.isoformat(), ev.temp_mode, raw_c, n_samples, unit="C"
+                                )
+                            scale = 1.8 if ev.unit.upper() == "F" else 1.0
+                            ev.applied_bias = round(applied_c * scale, 3)
+                            ev.raw_bias = round(raw_c * scale, 3)
 
                     if ev.event_id in nws_map:
                         ev.nws_temp, ev.nws_desc = nws_map[ev.event_id]

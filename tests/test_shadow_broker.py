@@ -865,10 +865,16 @@ def test_engine2_blocks_same_event_same_side_stacking(tmp_path: Path) -> None:
     ok1, _ = broker.place_signal(s1, {"tok-sh-13": b1})
     assert ok1
     # Same event + same YES side on adjacent bucket MUST be rejected!
-    ok2, msg2 = broker.place_signal(s2, {"tok-sh-12": b2})
+    ok2, _msg2 = broker.place_signal(s2, {"tok-sh-12": b2})
     assert not ok2
-    # Opposite side (NO) on a different bucket IS allowed
+    # Opposite side (NO) on the SAME city-day event_slug is ALSO rejected (correlated double-betting)!
     ok3, _ = broker.place_signal(s3_no, {"tok-sh-15": b3})
-    assert ok3
+    assert not ok3
+    # Different event_slug (next day) IS allowed
+    s4_next = _make_maker_signal(city="Shanghai", cond_id="c-sh-next", token_id="tok-sh-next", price=0.78, shares=5.0, side="NO")
+    s4_next.event_slug = "highest-temperature-in-shanghai-on-december-31-2026"
+    b4 = _make_book("tok-sh-next", bids=[(0.78, 0.0)], asks=[(0.82, 40.0)])
+    ok4, _ = broker.place_signal(s4_next, {"tok-sh-next": b4})
+    assert ok4
     _assert_cash_conserved(db)
     db.close()

@@ -199,7 +199,7 @@ class MainWindow(QMainWindow):
         fl.setSpacing(3)
         self._nav_mode_lbl = QLabel("● SHADOW 影子盘")
         self._nav_mode_lbl.setStyleSheet(f"color: {CYAN}; font-size: 10.5px; font-weight: 700; border: none;")
-        ver_lbl = QLabel("PolyWeather v1.0\nDPAPI Local Vault")
+        ver_lbl = QLabel("PolyWeather v2.0\nCloud Sync + DPAPI")
         ver_lbl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 9.5px; border: none;")
         fl.addWidget(self._nav_mode_lbl)
         fl.addWidget(ver_lbl)
@@ -340,7 +340,7 @@ class MainWindow(QMainWindow):
             self._last_gate,
             orch.live_adapter,
         )
-        self.risk_vault.set_cloud_readonly_mode(self._is_cloud_ro())
+        self._apply_cloud_readonly_state()
         if hasattr(orch, "get_local_prefs") and hasattr(self.risk_vault, "load_cloud_state"):
             prefs = orch.get_local_prefs()
             self.risk_vault.load_cloud_state(prefs)
@@ -357,6 +357,18 @@ class MainWindow(QMainWindow):
     def _is_cloud_ro(self) -> bool:
         orch = self.orchestrator
         return bool(hasattr(orch, "is_cloud_sync_active") and orch.is_cloud_sync_active())
+
+    def _apply_cloud_readonly_state(self, active: bool | None = None) -> None:
+        ro = self._is_cloud_ro() if active is None else bool(active)
+        self.live_desk.set_cloud_readonly_mode(ro)
+        self.orders_ledger.set_cloud_readonly_mode(ro)
+        self.top_bar.set_cloud_readonly_mode(ro)
+        self.risk_vault.set_cloud_readonly_mode(ro)
+        self._act_pause.setEnabled(not ro)
+        if ro:
+            self._act_pause.setText("云端托管扫描中")
+        else:
+            self._act_pause.setText("继续扫描" if self._is_paused else "暂停扫描")
 
     def _guard_cloud_readonly(self, action_name: str) -> bool:
         if not self._is_cloud_ro():
@@ -383,6 +395,14 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("请在【风控与保险箱】右下角绑定 GitHub 云端统一账本。", 6000)
 
     def _on_cloud_sync_saved(self, enabled: bool, repo: str) -> None:
+        if enabled and self.orchestrator.cfg.trading_mode == "LIVE":
+            msg = "当前处于 LIVE 实盘模式，请先切回 SHADOW 影子模式再开启云端同步"
+            QMessageBox.warning(self, "云端同步配置无效", msg)
+            self.risk_vault.update_cloud_status("ERR", msg)
+            if hasattr(self.orchestrator, "get_local_prefs"):
+                self.risk_vault.load_cloud_state(self.orchestrator.get_local_prefs())
+            return
+
         if enabled and not self._is_cloud_ro():
             ans = QMessageBox.question(
                 self,
@@ -406,7 +426,7 @@ class MainWindow(QMainWindow):
             return
         self.statusBar().showMessage(msg, 6000)
         self._update_mode_indicators()
-        self.risk_vault.set_cloud_readonly_mode(self._is_cloud_ro())
+        self._apply_cloud_readonly_state()
         if hasattr(self.orchestrator, "get_local_prefs"):
             self.risk_vault.load_cloud_state(self.orchestrator.get_local_prefs(), msg)
 
@@ -424,9 +444,13 @@ class MainWindow(QMainWindow):
         active = self._is_cloud_ro()
         self.top_bar.update_cloud_sync(state, detail, enabled=active)
         self.risk_vault.update_cloud_status(state, detail)
-        self.risk_vault.set_cloud_readonly_mode(active)
+        self._apply_cloud_readonly_state(active)
         self._update_mode_indicators()
-        if str(state or "").upper() == "OK" and self.stack.currentIndex() == 4:
+        if (
+            str(state or "").upper() == "OK"
+            and "已更新" in str(detail or "")
+            and self.stack.currentIndex() == 4
+        ):
             self.risk_vault.load_state(
                 self.orchestrator.cfg,
                 self.orchestrator.vault,
@@ -477,9 +501,9 @@ class MainWindow(QMainWindow):
                 self._last_gate,
                 self.orchestrator.live_adapter,
             )
-            self.risk_vault.set_cloud_readonly_mode(self._is_cloud_ro())
             if hasattr(self.orchestrator, "get_local_prefs") and hasattr(self.risk_vault, "load_cloud_state"):
                 self.risk_vault.load_cloud_state(self.orchestrator.get_local_prefs())
+        self._apply_cloud_readonly_state()
 
     def _on_periodic_refresh(self) -> None:
         if not self.isVisible():
@@ -487,8 +511,6 @@ class MainWindow(QMainWindow):
         idx = self.stack.currentIndex()
         if idx == 1:
             self.orders_ledger.refresh_from_db(self.orchestrator.db, self.orchestrator.book_store)
-        elif idx == 3 and self._last_gate is not None:
-            self.verification_gate.refresh(self.orchestrator.db, self._last_summary, self._last_gate)
 
     def _on_book_tick(self, token_id: str) -> None:
         self.live_desk.on_book_tick(token_id, self.orchestrator.book_store)

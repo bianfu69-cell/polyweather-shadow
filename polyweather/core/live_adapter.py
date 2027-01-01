@@ -9,6 +9,7 @@ from typing import Any
 
 from polyweather.config import CLOB_BASE, ENGINE_MERGE_SANDBOX, RiskConfig
 from polyweather.core.models import SignalCard
+from polyweather.data_feeds.station_meta import resolve_http_proxy
 from polyweather.storage.vault import LocalVault
 
 _ETH_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
@@ -61,6 +62,30 @@ class LiveClobAdapter:
         self._creds_key: tuple[str, str | None, int] | None = None
         self._sig_type: int = 0
         self._funder: str | None = None
+        self._applied_proxy: str | None = None
+
+    def _apply_proxy_best_effort(self, proxy_url: str) -> None:
+        try:
+            resolved = resolve_http_proxy(proxy_url)
+            if not resolved or resolved == self._applied_proxy:
+                return
+            import httpx
+            from py_clob_client.http_helpers import helpers as clob_http_helpers
+
+            old_client = getattr(clob_http_helpers, "_http_client", None)
+            clob_http_helpers._http_client = httpx.Client(
+                http2=True,
+                proxy=resolved,
+                trust_env=False,
+            )
+            self._applied_proxy = resolved
+            if old_client is not None and hasattr(old_client, "close"):
+                try:
+                    old_client.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     def reload_credentials(self) -> None:
         """Reset cached CLOB client and API credentials."""
@@ -235,6 +260,8 @@ class LiveClobAdapter:
             return False, f"全局急停中 ({cfg.kill_switch_reason})，已拒绝实盘下单"
         if signal.engine == ENGINE_MERGE_SANDBOX:
             return False, "引擎三 (双边MERGE沙盒) 永久禁止实盘自动下单"
+        if signal.grade == "SANDBOX":
+            return False, "沙盒 (SANDBOX) 信号永久禁止实盘自动下单"
         if signal.side not in ("YES", "NO"):
             return False, f"不支持的实盘方向 {signal.side}"
         if signal.order_type not in ("MAKER", "TAKER"):
@@ -249,6 +276,7 @@ class LiveClobAdapter:
         if float(signal.est_cost_usd) > float(cfg.max_trade_usd) + 1e-6:
             return False, f"单笔金额 ${signal.est_cost_usd:.2f} 超出风控上限 ${cfg.max_trade_usd:.2f}"
 
+        self._apply_proxy_best_effort(str(getattr(cfg, "proxy_url", "") or ""))
         client, _, err = self._ensure_client_and_creds()
         if client is None:
             return False, err
@@ -269,43 +297,45 @@ class LiveClobAdapter:
             )
 
             if signal.order_type == "MAKER":
+                maker_size = round(float(signal.target_shares), 2)
+                actual_cost = round(maker_size * limit_px, 4)
+                if not (0.0 < actual_cost <= float(cfg.max_trade_usd) + 1e-6):
+                    return (
+                        False,
+                        f"挂单量化后金额 ${actual_cost:.4f} 超出风控上限 ${cfg.max_trade_usd:.2f} 或无效",
+                    )
                 expiration = int(time.time()) + 60 + int(cfg.e2_order_ttl_sec)
                 order_args = OrderArgs(
                     token_id=signal.token_id,
                     price=limit_px,
-                    size=round(float(signal.target_shares), 2),
+                    size=maker_size,
                     side=BUY,
                     expiration=expiration,
                 )
                 signed = client.create_order(order_args, options=options)
                 resp = client.post_order(signed, OrderType.GTD, post_only=True)
             else:
+                q_size, q_cost = _quantize_taker_size(
+                    signal.target_shares,
+                    limit_px,
+                    cfg.max_trade_usd,
+                )
+                if q_size <= 0.0 or q_cost <= 0.0:
+                    return False, "吃单份数量化后为 0"
+                if q_size < req_min - 1e-6:
+                    return False, f"吃单量化后份数 ({q_size:.4f}) 低于最低要求 ({req_min:.0f} 份)"
                 if hasattr(client, "create_market_order"):
                     from py_clob_client.clob_types import MarketOrderArgs
 
-                    _, cost_usd = _quantize_taker_size(
-                        signal.target_shares,
-                        limit_px,
-                        cfg.max_trade_usd,
-                    )
-                    if cost_usd <= 0.0:
-                        return False, "吃单金额量化后为 0"
                     mkt_args = MarketOrderArgs(
                         token_id=signal.token_id,
-                        amount=cost_usd,
+                        amount=q_cost,
                         side=BUY,
                         price=limit_px,
                         order_type=OrderType.FOK,
                     )
                     signed = client.create_market_order(mkt_args, options=options)
                 else:
-                    q_size, q_cost = _quantize_taker_size(
-                        signal.target_shares,
-                        limit_px,
-                        cfg.max_trade_usd,
-                    )
-                    if q_size <= 0.0 or q_cost <= 0.0:
-                        return False, "吃单份数量化后为 0"
                     order_args = OrderArgs(
                         token_id=signal.token_id,
                         price=limit_px,

@@ -52,22 +52,16 @@ def _fmt_signed_usd(val: float) -> str:
     return "$0.00"
 
 
-class _TimeAxisItem(pg.AxisItem):
-    """Compact HH:MM timestamp formatter for equity snapshots (only at integer ticks)."""
-
-    def __init__(self, labels_map: dict[int, str], *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self._labels_map = labels_map
-
-    def tickStrings(self, values, scale, spacing):  # noqa: ANN001
-        out = []
-        for v in values:
-            idx = int(round(v))
-            if abs(v - idx) > 1e-4:
-                out.append("")
-            else:
-                out.append(self._labels_map.get(idx, ""))
-        return out
+def _parse_epoch_ts(iso_str: str) -> float | None:
+    if not iso_str:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(str(iso_str).strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return float(parsed.timestamp())
+    except Exception:
+        return None
 
 
 class _GateKpiCard(QFrame):
@@ -108,6 +102,7 @@ class _GateKpiCard(QFrame):
         layout.addWidget(self._value)
 
         self._sub = QLabel(target_hint)
+        self._sub.setWordWrap(True)
         self._sub.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; border: none;")
         layout.addWidget(self._sub)
 
@@ -159,24 +154,11 @@ class _GateKpiCard(QFrame):
         )
 
 
-def _format_short_ts(iso_str: str) -> str:
-    if not iso_str:
-        return ""
-    try:
-        parsed = dt.datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
-        if parsed.tzinfo is not None:
-            parsed = parsed.astimezone()
-        return parsed.strftime("%m-%d %H:%M")
-    except Exception:
-        return iso_str[11:16] if len(iso_str) >= 16 else iso_str
-
-
 class VerificationGateWidget(QWidget):
     """Graduation Gate KPI dashboard, equity curve chart, engine breakdown & BSS calibration."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._time_labels: dict[int, str] = {}
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -254,7 +236,7 @@ class VerificationGateWidget(QWidget):
         ch_hdr.addWidget(self._eq_meta)
         chart_layout.addLayout(ch_hdr)
 
-        axis_bottom = _TimeAxisItem(self._time_labels, orientation="bottom")
+        axis_bottom = pg.DateAxisItem(orientation="bottom")
         self._plot = pg.PlotWidget(axisItems={"bottom": axis_bottom})
         self._plot.setMinimumHeight(230)
         self._plot.setMaximumHeight(300)
@@ -407,10 +389,17 @@ class VerificationGateWidget(QWidget):
             if not gate.net_pnl_ok:
                 missing.append(f"门禁净收益 {_fmt_signed_usd(gate.net_pnl_usd)} (需 > $0)")
             if not gate.bss_ok:
+                bss_str = (
+                    f" ({gate.engine2_bss_pct:+.2f}%)"
+                    if gate.engine2_bss_pct is not None
+                    else ""
+                )
                 if gate.engine2_bss_samples < gate.engine2_bss_target:
-                    missing.append(f"引擎二 BSS 样本 {gate.engine2_bss_samples}/{gate.engine2_bss_target}")
+                    missing.append(
+                        f"引擎二 BSS 样本 {gate.engine2_bss_samples}/{gate.engine2_bss_target}{bss_str}"
+                    )
                 else:
-                    missing.append("引擎二 BSS 未大于 0%")
+                    missing.append(f"引擎二 BSS{bss_str} 未大于 0%")
             if not gate.drawdown_ok:
                 missing.append("回撤超限")
             accent = AMBER if gate.passed_count >= 2 else RED
@@ -441,14 +430,32 @@ class VerificationGateWidget(QWidget):
             badge_text="已达标" if gate.settled_ok else "累计中",
         )
 
+        realized_pnl = float(
+            summary.get("realized_pnl_usd", gate.total_pnl_usd - gate.unrealized_pnl_usd)
+            or 0.0
+        )
+        unrealized_pnl = float(
+            summary.get("unrealized_pnl_usd", gate.unrealized_pnl_usd) or 0.0
+        )
+        total_pnl = float(summary.get("total_pnl_usd", gate.total_pnl_usd) or 0.0)
         pnl_status = "PASS" if gate.net_pnl_ok else ("FAIL" if gate.net_pnl_usd < -2.0 else "WARN")
         pnl_bar = 50.0 + (gate.net_pnl_usd / 12.0) * 50.0
         self._card_pnl.update_state(
             value_text=_fmt_signed_usd(gate.net_pnl_usd),
-            sub_text="要求引擎一+二扣费净收益严格 > $0.00",
+            sub_text=(
+                f"已实现 {_fmt_signed_usd(realized_pnl)} | "
+                f"未实现 {_fmt_signed_usd(unrealized_pnl)} | "
+                f"总盈亏 {_fmt_signed_usd(total_pnl)}"
+            ),
             progress_pct=100.0 if gate.net_pnl_ok else max(5.0, pnl_bar),
             status=pnl_status,
             badge_text="已达标" if gate.net_pnl_ok else ("亏损" if gate.net_pnl_usd < 0 else "持平"),
+        )
+        self._card_pnl.setToolTip(
+            "实盘门禁采用保守净收益口径：min(已实现盈亏, 总盈亏) > $0.00。\n"
+            f"当前：已实现 {_fmt_signed_usd(realized_pnl)} · 未实现 {_fmt_signed_usd(unrealized_pnl)} · "
+            f"总盈亏 {_fmt_signed_usd(total_pnl)} ⇒ 门禁考核值 {_fmt_signed_usd(gate.net_pnl_usd)}\n"
+            "（防止账面浮盈虚高掩盖真实已实现亏损，也防止用未实现浮亏掩耳盗铃；仅统计引擎一+二）"
         )
 
         bss_target = max(1, int(getattr(gate, "engine2_bss_target", 30) or 30))
@@ -473,7 +480,7 @@ class VerificationGateWidget(QWidget):
                 bss_status = "FAIL"
                 bss_badge = "劣于市场"
             self._card_bss.update_state(
-                value_text=f"{bss_val:+.1f}%",
+                value_text=f"{bss_val:+.2f}%",
                 sub_text=f"样本进度 {gate.engine2_bss_samples} / {bss_target} 笔 · BSS = 1 - BS_model / BS_mkt",
                 progress_pct=sample_pct,
                 status=bss_status,
@@ -500,7 +507,7 @@ class VerificationGateWidget(QWidget):
     def _refresh_equity_chart(self, db: TerminalDB, summary: dict) -> None:
         cfg = db.load_risk_config()
         baseline = float(cfg.initial_bankroll_usd or 100.0)
-        snaps = db.get_equity_curve(limit=400)
+        snaps = db.get_equity_curve(limit=2000)
 
         equity = float(summary.get("equity_usd", baseline))
         cash = float(summary.get("cash_usd", baseline))
@@ -512,25 +519,25 @@ class VerificationGateWidget(QWidget):
         self._baseline.setValue(baseline)
         self._baseline.label.setFormat(f"${baseline:.0f} 基准")
 
-        self._time_labels.clear()
-        if not snaps:
-            xs = [0, 1]
+        xs: list[float] = []
+        ys: list[float] = []
+        for s in snaps:
+            ep = _parse_epoch_ts(str(s.get("ts", "")))
+            if ep is None:
+                continue
+            xs.append(ep)
+            ys.append(float(s.get("equity_usd", baseline)))
+
+        now_epoch = float(dt.datetime.now(dt.timezone.utc).timestamp())
+        if not xs:
+            xs = [now_epoch - 60.0, now_epoch]
             ys = [baseline, equity]
-            self._time_labels[0] = "初始"
-            self._time_labels[1] = "当前"
             self._eq_empty.setVisible(True)
-            self._eq_empty.setPos(0.5, baseline)
-        elif len(snaps) == 1:
-            xs = [0, 1]
-            ys = [float(snaps[0].get("equity_usd", baseline)), equity]
-            self._time_labels[0] = _format_short_ts(str(snaps[0].get("ts", ""))) or "初始"
-            self._time_labels[1] = "当前"
-            self._eq_empty.setVisible(False)
+            self._eq_empty.setPos(now_epoch - 30.0, baseline)
         else:
-            xs = list(range(len(snaps)))
-            ys = [float(s.get("equity_usd", baseline)) for s in snaps]
-            for i, s in enumerate(snaps):
-                self._time_labels[i] = _format_short_ts(str(s.get("ts", "")))
+            if now_epoch > xs[-1]:
+                xs.append(now_epoch)
+                ys.append(equity)
             self._eq_empty.setVisible(False)
 
         latest = ys[-1] if ys else baseline
@@ -543,7 +550,9 @@ class VerificationGateWidget(QWidget):
         ymax = max(max(ys), baseline)
         pad = max(1.0, (ymax - ymin) * 0.25)
         self._plot.setYRange(ymin - pad, ymax + pad, padding=0)
-        self._plot.setXRange(0, max(1, xs[-1]), padding=0.02)
+        x_min = xs[0]
+        x_max = max(xs[-1], x_min + 60.0)
+        self._plot.setXRange(x_min, x_max, padding=0.02)
 
     def _refresh_engine_table(self, db: TerminalDB, summary: dict, gate: GateStatus) -> None:
         raw_stats = summary.get("engine_stats")

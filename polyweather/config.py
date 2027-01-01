@@ -126,7 +126,7 @@ class RiskConfig:
     # Strategy edge & spread thresholds
     e1_min_edge: float = 0.015       # 1.5% after taker fee for deterministic METAR arb
     e2_yes_min_edge: float = 0.060   # 6.0% post-shrinkage for passive YES Maker (12c-55c)
-    e2_no_min_edge: float = 0.045    # 4.5% post-shrinkage for passive NO Maker (70c-92c)
+    e2_no_min_edge: float = 0.065    # 6.5% post-shrinkage for passive NO Maker (70c-82c)
     e2_min_alpha: float = 0.025      # 2.5% min alpha vs unified market mid (prevents wide-spread illusion)
     e2_max_spread_yes: float = 0.08  # 8c max spread for YES Maker
     e2_max_spread_no: float = 0.06   # 6c max spread for NO Maker

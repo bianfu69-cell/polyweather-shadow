@@ -67,7 +67,7 @@ def _apply_cloud_runtime_overrides(cfg: Any) -> None:
     cfg.engine3_sandbox_enabled = False
     cfg.auto_shadow_execute = True
     cfg.proxy_url = ""
-    cfg.e2_order_ttl_sec = max(int(cfg.e2_order_ttl_sec), 1800)
+    cfg.e2_order_ttl_sec = max(int(cfg.e2_order_ttl_sec), 10800)
     cfg.clamp_bounds()
 
 
@@ -193,10 +193,64 @@ def _unpack_ensemble(
     return by_model, flat, (1 if flat else 0)
 
 
+def _select_balanced_events(
+    events: list[WeatherEventData],
+    top_n: int,
+    now_utc: dt.datetime | None = None,
+) -> list[WeatherEventData]:
+    """Allocate up to half of slots to today/yesterday (preferring official METAR) and the rest to FUTURE."""
+    cap = max(1, int(top_n))
+    if len(events) <= cap:
+        return sorted(events, key=lambda e: float(e.volume_24h or 0.0), reverse=True)
+
+    ref_now = now_utc or dt.datetime.now(dt.timezone.utc)
+    current_group: list[WeatherEventData] = []
+    future_group: list[WeatherEventData] = []
+
+    for ev in events:
+        if ev.metar is not None:
+            is_cur = ev.metar.day_status in ("IN_PROGRESS", "COMPLETED_METAR", "PAST_NON_METAR")
+        else:
+            td = _parse_date(ev.target_date)
+            local_today = ref_now.astimezone(_station_tz(ev)).date()
+            is_cur = td is not None and td <= local_today
+        if is_cur:
+            current_group.append(ev)
+        else:
+            future_group.append(ev)
+
+    current_group.sort(
+        key=lambda e: (bool(e.is_metar_official), float(e.volume_24h or 0.0)),
+        reverse=True,
+    )
+    future_group.sort(key=lambda e: float(e.volume_24h or 0.0), reverse=True)
+
+    cur_quota = cap // 2
+    selected: list[WeatherEventData] = []
+    selected_ids: set[int] = set()
+
+    for ev in current_group[:cur_quota]:
+        selected.append(ev)
+        selected_ids.add(id(ev))
+
+    rem_for_future = cap - len(selected)
+    for ev in future_group[:rem_for_future]:
+        selected.append(ev)
+        selected_ids.add(id(ev))
+
+    if len(selected) < cap:
+        leftover = [ev for ev in events if id(ev) not in selected_ids]
+        leftover.sort(key=lambda e: float(e.volume_24h or 0.0), reverse=True)
+        selected.extend(leftover[: cap - len(selected)])
+
+    return selected
+
+
 def cancel_invalidated_e2_orders(
     db: TerminalDB,
     broker: ShadowBroker,
     events: list[WeatherEventData],
+    skip_cids: set[str] | None = None,
 ) -> int:
     """Cancel resting Engine 2 Maker orders whose bucket invalidated or entered toxic window.
 
@@ -220,7 +274,10 @@ def cancel_invalidated_e2_orders(
     for o in open_orders:
         if o.get("engine") != ENGINE_WEATHER_MAKER:
             continue
-        hit = bucket_lookup.get(o.get("condition_id", ""))
+        cid = str(o.get("condition_id") or "").strip()
+        if skip_cids and cid in skip_cids:
+            continue
+        hit = bucket_lookup.get(cid)
         if hit is None:
             continue
         ev, b = hit
@@ -260,16 +317,17 @@ def cancel_invalidated_e2_orders(
                     cancelled_cnt += 1
                 continue
 
-        p_side_cal = float(b.p_cal) if str(o["side"]).upper() == "YES" else (1.0 - float(b.p_cal))
-        limit_px = float(o["limit_price"])
-        if p_side_cal - limit_px < 0.01:
-            ok, _ = broker.cancel_order(
-                o["order_id"],
-                f"自动撤单: 校准优势收窄 ({p_side_cal*100:.1f}¢ - {limit_px*100:.1f}¢ < 1.0¢)",
-                apply_cooldown=False,
-            )
-            if ok:
-                cancelled_cnt += 1
+        if ev.ensemble_count > 0:
+            p_side_cal = float(b.p_cal) if str(o["side"]).upper() == "YES" else (1.0 - float(b.p_cal))
+            limit_px = float(o["limit_price"])
+            if p_side_cal - limit_px < 0.01:
+                ok, _ = broker.cancel_order(
+                    o["order_id"],
+                    f"自动撤单: 校准优势收窄 ({p_side_cal*100:.1f}¢ - {limit_px*100:.1f}¢ < 1.0¢)",
+                    apply_cooldown=False,
+                )
+                if ok:
+                    cancelled_cnt += 1
 
     return cancelled_cnt
 
@@ -361,7 +419,7 @@ def run_cloud_cycle(
     out_dir: Path | str,
     *,
     run_id: str = "",
-    top_n: int = 18,
+    top_n: int = 36,
     reset_fresh_bankroll: float | None = None,
     unlock_kill_switch: bool = False,
 ) -> dict[str, Any]:
@@ -407,35 +465,45 @@ def run_cloud_cycle(
             stats["warnings"].extend(anomalies[:5])
 
         # 1) Replay real Polymarket Data API v2 trades for existing OPEN_ORDERs
+        failed_cids: set[str] = set()
         open_orders = db.get_orders(statuses=("OPEN_ORDER",), limit=2000)
-        open_cids = sorted({str(o.get("condition_id") or "").strip() for o in open_orders if o.get("condition_id")})
+        cid_created_vals: dict[str, list[int]] = {}
+        for o in open_orders:
+            cid = str(o.get("condition_id") or "").strip()
+            if not cid:
+                continue
+            ms = _parse_iso_ms(str(o.get("created_at") or ""))
+            if ms is not None and ms > 0:
+                cid_created_vals.setdefault(cid, []).append(ms)
+            else:
+                cid_created_vals.setdefault(cid, [])
+        open_cids = sorted(cid_created_vals.keys())
         if open_cids:
-            created_ms_vals = [
-                ms
-                for o in open_orders
-                if (ms := _parse_iso_ms(str(o.get("created_at") or ""))) is not None and ms > 0
-            ]
-            earliest_open_ms = min(created_ms_vals) if created_ms_vals else 0
-
+            now_ms = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000)
             fetched_trades: list[dict[str, Any]] = []
             with ThreadPoolExecutor(max_workers=min(6, len(open_cids))) as pool:
-                futs = {
-                    pool.submit(
-                        fetch_market_trades_v2,
-                        cid,
-                        limit=500,
-                        max_pages=3,
-                        since_ms=earliest_open_ms,
-                        raise_on_error=True,
-                    ): cid
-                    for cid in open_cids
-                }
+                futs = {}
+                for cid in open_cids:
+                    vals = cid_created_vals.get(cid) or []
+                    cid_since_ms = min(vals) if vals else 0
+                    max_pages = 5 if (now_ms - cid_since_ms) > 3_600_000 else 3
+                    futs[
+                        pool.submit(
+                            fetch_market_trades_v2,
+                            cid,
+                            limit=500,
+                            max_pages=max_pages,
+                            since_ms=cid_since_ms,
+                            raise_on_error=True,
+                        )
+                    ] = cid
                 for fut in as_completed(futs):
                     cid = futs[fut]
                     try:
                         rows = fut.result() or []
                         fetched_trades.extend(rows)
                     except Exception as exc:
+                        failed_cids.add(cid)
                         stats["warnings"].append(f"trades fetch err ({cid[:10]}): {exc}")
 
             stats["trades_fetched"] = len(fetched_trades)
@@ -465,12 +533,15 @@ def run_cloud_cycle(
                     db.mark_replayed_trades(processed_keys)
                 stats["trades_replayed"] = len(processed_keys)
 
-        # 2) Official CLOB settlements (explicit winner=True only)
+        # 2) Official CLOB settlements (explicit winner=True only) & closed-market open-order cancels
+        res_cache: dict[str, dict[str, Any] | None] = {}
         open_pos = db.get_positions(statuses=("OPEN", "ONE_LEGGED_EXPOSED"), limit=500)
         if open_pos:
             pos_cids = sorted({str(p["condition_id"]) for p in open_pos if p.get("condition_id")})
             for cid in pos_cids:
-                res = fetch_market_resolution(cid)
+                if cid not in res_cache:
+                    res_cache[cid] = fetch_market_resolution(cid)
+                res = res_cache[cid]
                 if not res or not res.get("closed"):
                     continue
                 winner = res.get("winning_outcome")
@@ -486,10 +557,31 @@ def run_cloud_cycle(
                     if ok:
                         stats["settled_this_run"] += 1
 
+        rem_open_orders = db.get_orders(statuses=("OPEN_ORDER",), limit=2000)
+        rem_order_cids = sorted({
+            str(o.get("condition_id") or "").strip()
+            for o in rem_open_orders
+            if o.get("condition_id") and str(o.get("condition_id") or "").strip() not in failed_cids
+        })
+        for cid in rem_order_cids:
+            if cid not in res_cache:
+                res_cache[cid] = fetch_market_resolution(cid)
+            res = res_cache[cid]
+            if not res or not res.get("closed"):
+                continue
+            for o in rem_open_orders:
+                if str(o.get("condition_id") or "").strip() != cid:
+                    continue
+                broker.cancel_order(
+                    o["order_id"],
+                    "市场已官方关闭结算，自动撤单",
+                    apply_cooldown=False,
+                )
+
         # 3) Fetch active weather events, METAR, Ensemble/Hourly & NWS, then orderbooks last
         gamma_err = False
         try:
-            events = fetch_active_weather_events(limit=50, pages=2)
+            events = fetch_active_weather_events(limit=50, pages=6)
         except Exception as exc:
             events = []
             gamma_err = True
@@ -503,15 +595,23 @@ def run_cloud_cycle(
         hourly_map: dict[Any, Any] = {}
         nws_map: dict[str, tuple[float | None, str]] = {}
         unique_icaos: list[str] = []
-        fetch_window_start_utc = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=48)
+        now_utc_step3 = dt.datetime.now(dt.timezone.utc)
+        metar_hours = 48
+        fetch_window_start_utc = now_utc_step3 - dt.timedelta(hours=metar_hours)
 
         if not events:
             if not gamma_err:
                 gerr = get_last_gamma_error() or "未获取到活跃气象事件"
                 stats["warnings"].append(f"Gamma degraded: {gerr}")
         else:
-            events.sort(key=lambda e: float(e.volume_24h or 0.0), reverse=True)
-            primary_events = events[: max(1, int(top_n))]
+            primary_events = _select_balanced_events(events, top_n, now_utc=now_utc_step3)
+            local_today_utc = now_utc_step3.date()
+            if any(
+                (td := _parse_date(ev.target_date)) is not None and td < local_today_utc
+                for ev in primary_events
+            ):
+                metar_hours = 72
+                fetch_window_start_utc = now_utc_step3 - dt.timedelta(hours=metar_hours)
 
             for ev in primary_events:
                 for b in ev.buckets:
@@ -526,7 +626,7 @@ def run_cloud_cycle(
             stats["metar_total"] = len(unique_icaos)
 
             with ThreadPoolExecutor(max_workers=4) as pool:
-                f_metar = pool.submit(fetch_metar_batch, unique_icaos, 48)
+                f_metar = pool.submit(fetch_metar_batch, unique_icaos, metar_hours)
                 f_ens = pool.submit(fetch_open_meteo_ensemble_batch, ens_coords, 4)
                 f_hourly = pool.submit(fetch_open_meteo_hourly_batch, hourly_coords)
                 try:
@@ -614,25 +714,26 @@ def run_cloud_cycle(
                         fetch_window_start_utc=fetch_window_start_utc,
                     )
 
-                if icao and metar_rows and hourly_json is not None:
+                if icao:
                     priors = db.get_prior_biases(
                         icao, ev.temp_mode, local_today.isoformat(), limit=14, unit="C"
                     )
-                    applied_c, raw_c, n_samples = _call_compute_station_bias(
-                        metar_rows=metar_rows,
-                        hourly_utc=hourly_json,
-                        utc_offset_sec=ev.utc_offset_sec,
-                        local_today=local_today,
-                        temp_mode=ev.temp_mode,
-                        prior_biases=priors,
-                        tz_name=ev.tz_name,
-                        fetch_window_start_utc=fetch_window_start_utc,
-                    )
-                    if n_samples >= 3:
-                        db.save_bias(icao, local_today.isoformat(), ev.temp_mode, raw_c, n_samples, unit="C")
-                    scale = 1.8 if ev.unit.upper() == "F" else 1.0
-                    ev.applied_bias = round(applied_c * scale, 3)
-                    ev.raw_bias = round(raw_c * scale, 3)
+                    if (metar_rows and hourly_json is not None) or priors:
+                        applied_c, raw_c, n_samples = _call_compute_station_bias(
+                            metar_rows=metar_rows or [],
+                            hourly_utc=hourly_json,
+                            utc_offset_sec=ev.utc_offset_sec,
+                            local_today=local_today,
+                            temp_mode=ev.temp_mode,
+                            prior_biases=priors,
+                            tz_name=ev.tz_name,
+                            fetch_window_start_utc=fetch_window_start_utc,
+                        )
+                        if n_samples >= 4:
+                            db.save_bias(icao, local_today.isoformat(), ev.temp_mode, raw_c, n_samples, unit="C")
+                        scale = 1.8 if ev.unit.upper() == "F" else 1.0
+                        ev.applied_bias = round(applied_c * scale, 3)
+                        ev.raw_bias = round(raw_c * scale, 3)
 
                 if ev.event_id in nws_map:
                     ev.nws_temp, ev.nws_desc = nws_map[ev.event_id]
@@ -648,20 +749,29 @@ def run_cloud_cycle(
             stats["nwp_ok"] = sum(1 for ev in primary_events if ev.ensemble_count > 0)
             stats["events_calibrated"] = sum(1 for ev in primary_events if ev.calibrated)
 
-        # 4) Book updates, expiry housekeeping & invalidated Engine 2 cancels
+        # 4) Invalidated Engine 2 cancels & expiry housekeeping BEFORE book-cross updates
+        if primary_events:
+            stats["e2_cancelled"] = cancel_invalidated_e2_orders(
+                db, broker, primary_events, skip_cids=failed_cids
+            )
+
+        hk_events = broker.tick_housekeeping(rest_books, skip_expire_cids=failed_cids)
+        stats["housekeeping_events"] = len(hk_events)
+
+        failed_order_tokens: set[str] = set()
+        if failed_cids:
+            for o in db.get_orders(statuses=("OPEN_ORDER",), limit=2000):
+                if str(o.get("condition_id") or "").strip() in failed_cids:
+                    if o.get("token_id"):
+                        failed_order_tokens.add(str(o["token_id"]))
+
         for bk in rest_books.values():
-            if broker.has_active_interest(bk.token_id):
+            if bk.token_id not in failed_order_tokens and broker.has_active_interest(bk.token_id):
                 ev_list = broker.on_book_update(bk)
                 if ev_list:
                     stats["book_events"] += len(ev_list)
             else:
                 broker.update_book_cache_only(bk)
-
-        hk_events = broker.tick_housekeeping(rest_books)
-        stats["housekeeping_events"] = len(hk_events)
-
-        if primary_events:
-            stats["e2_cancelled"] = cancel_invalidated_e2_orders(db, broker, primary_events)
 
         # 5) Signals & shadow placement (never places if kill switch is tripped)
         calibrated_events = [ev for ev in primary_events if ev.calibrated]

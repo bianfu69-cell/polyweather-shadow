@@ -202,6 +202,7 @@ class SignalCard:
     entry_spread: float = 0.0
     vwap_price: float = 0.0
     p_side_mid: float = 0.0
+    expires_cap_iso: str = ""
 
 
 @dataclass

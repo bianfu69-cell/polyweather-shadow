@@ -125,14 +125,11 @@ def _make_event_for_strategies(
 # ----------------------------------------------------------------------
 def test_per_market_tick_size_001_produces_legal_2_decimal_prices() -> None:
     cfg = RiskConfig(engine1_enabled=False, engine2_enabled=True, engine3_sandbox_enabled=False)
-    ev = _make_event_for_strategies(tick_size=0.01, p_cal=0.20, p_market=0.12)
-    # NO side: p_no_cal = 0.80, bids=[(0.70, 50)], asks=[(0.74, 50)] -> with tick=0.01 -> 0.71 (never 0.701!)
-    # Also test 0.87 + 0.01 = 0.88 (never 0.871!) when p_cal=0.04 -> p_no_cal=0.96
-    ev.buckets[0].p_cal = 0.04
-    ev.buckets[0].p_market = 0.12
+    ev = _make_event_for_strategies(tick_size=0.01, p_cal=0.14, p_market=0.22)
+    # NO side: p_no_cal = 0.86, bids=[(0.74, 50)], asks=[(0.78, 50)] -> spread 0.04 >= 3*tick -> 0.75 (never 0.741!)
     books = {
-        "y-1": _make_book("y-1", bids=[(0.10, 10.0)], asks=[(0.15, 10.0)], tick_size=0.01),
-        "n-1": _make_book("n-1", bids=[(0.87, 50.0)], asks=[(0.90, 50.0)], tick_size=0.01),
+        "y-1": _make_book("y-1", bids=[(0.22, 10.0)], asks=[(0.26, 10.0)], tick_size=0.01),
+        "n-1": _make_book("n-1", bids=[(0.74, 50.0)], asks=[(0.78, 50.0)], tick_size=0.01),
     }
 
     sigs = generate_signals([ev], books, cfg)
@@ -140,8 +137,16 @@ def test_per_market_tick_size_001_produces_legal_2_decimal_prices() -> None:
     sig = sigs[0]
     assert sig.side == "NO"
     assert sig.tick_size == 0.01
-    assert sig.limit_price == pytest.approx(0.88, abs=1e-6)
+    assert sig.limit_price == pytest.approx(0.75, abs=1e-6)
     assert round(sig.limit_price * 100.0, 6) == int(round(sig.limit_price * 100.0))
+
+    # NO bids above new 82c risk-reward ceiling (e.g. 87c) are rejected cleanly
+    ev_hi = _make_event_for_strategies(tick_size=0.01, p_cal=0.04, p_market=0.12)
+    books_hi = {
+        "y-1": _make_book("y-1", bids=[(0.10, 10.0)], asks=[(0.15, 10.0)], tick_size=0.01),
+        "n-1": _make_book("n-1", bids=[(0.87, 50.0)], asks=[(0.90, 50.0)], tick_size=0.01),
+    }
+    assert generate_signals([ev_hi], books_hi, cfg) == []
 
 
 def test_engine3_combined_cost_capped_at_5_dollars() -> None:

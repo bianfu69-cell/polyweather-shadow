@@ -270,6 +270,7 @@ class LiveDeskWidget(QWidget):
         self._dirty_books = False
         self._pending_book_tokens: set[str] = set()
         self._chart_buckets: list[BucketData] = []
+        self._cloud_readonly: bool = False
 
         self._tape_coalesce_timer = QTimer(self)
         self._tape_coalesce_timer.setSingleShot(True)
@@ -1054,12 +1055,14 @@ class LiveDeskWidget(QWidget):
             if (ev.temp_mode or "HIGH").upper() == "HIGH":
                 obs_raw = f"{m.obs_max_raw:.1f}°{ev.unit}" if m.obs_max_raw is not None else "--"
                 obs_rnd = f"{m.obs_max_rounded}°{ev.unit}" if m.obs_max_rounded is not None else "--"
+                has_obs = m.obs_max_rounded is not None
             else:
                 obs_raw = f"{m.obs_min_raw:.1f}°{ev.unit}" if m.obs_min_raw is not None else "--"
                 obs_rnd = f"{m.obs_min_rounded}°{ev.unit}" if m.obs_min_rounded is not None else "--"
+                has_obs = m.obs_min_rounded is not None
             self._m_obs[1].setText(f"{obs_raw}/{obs_rnd}")
             self._m_obs[1].setStyleSheet(
-                f"color: {GREEN if m.obs_max_rounded is not None or m.obs_min_rounded is not None else TEXT_MUTED}; "
+                f"color: {GREEN if has_obs else TEXT_MUTED}; "
                 "border: none; background: transparent;"
             )
         else:
@@ -1069,6 +1072,7 @@ class LiveDeskWidget(QWidget):
             self._lbl_speci.setText("SPECI跳过: 0")
             self._m_local[1].setText("--")
             self._m_obs[1].setText("--/--")
+            self._m_obs[1].setStyleSheet(f"color: {TEXT_MUTED}; border: none; background: transparent;")
 
         if ev.nws_temp is None:
             _set_badge(self._badge_nws, "NWS --", TEXT_MUTED, BG_ELEVATED, BORDER)
@@ -1363,6 +1367,12 @@ class LiveDeskWidget(QWidget):
             self._sig_reason.setPlainText("")
             self._btn_shadow.setEnabled(False)
             self._btn_live.setEnabled(False)
+            if self._cloud_readonly:
+                self._btn_shadow.setToolTip("云端统一账本只读模式：禁止在本地模拟挂单")
+                self._btn_live.setToolTip("云端统一账本只读模式：禁止在本地实盘下单")
+            else:
+                self._btn_shadow.setToolTip("")
+                self._btn_live.setToolTip("")
             self._btn_copy.setEnabled(False)
             self._btn_open_url.setEnabled(False)
             return
@@ -1424,17 +1434,30 @@ class LiveDeskWidget(QWidget):
 
         is_sandbox = sig.engine == ENGINE_MERGE_SANDBOX or sig.grade == "SANDBOX"
         rejected = bool(sig.rejected_reason)
-        self._btn_shadow.setEnabled(not rejected)
-        self._btn_live.setEnabled((not rejected) and (not is_sandbox) and shares_ok)
-        if is_sandbox:
-            self._btn_live.setToolTip("引擎三 MERGE 沙盒严禁实盘下单")
-        elif rejected:
-            self._btn_live.setToolTip(f"风控拦截: {sig.rejected_reason}")
+        if self._cloud_readonly:
+            self._btn_shadow.setEnabled(False)
+            self._btn_shadow.setToolTip("云端统一账本只读模式：禁止在本地模拟挂单")
+            self._btn_live.setEnabled(False)
+            self._btn_live.setToolTip("云端统一账本只读模式：禁止在本地实盘下单")
         else:
-            self._btn_live.setToolTip("向实盘券商提交限价单（受毕业门与密钥保护）")
+            self._btn_shadow.setEnabled(not rejected)
+            self._btn_shadow.setToolTip(
+                f"风控拦截: {sig.rejected_reason}" if rejected else "向影子模拟盘发送委托"
+            )
+            self._btn_live.setEnabled((not rejected) and (not is_sandbox) and shares_ok)
+            if is_sandbox:
+                self._btn_live.setToolTip("引擎三 MERGE 沙盒严禁实盘下单")
+            elif rejected:
+                self._btn_live.setToolTip(f"风控拦截: {sig.rejected_reason}")
+            else:
+                self._btn_live.setToolTip("向实盘券商提交限价单（受毕业门与密钥保护）")
 
         self._btn_copy.setEnabled(True)
         self._btn_open_url.setEnabled(bool(sig.event_url))
+
+    def set_cloud_readonly_mode(self, cloud_active: bool) -> None:
+        self._cloud_readonly = bool(cloud_active)
+        self._render_signal_card(self._current_signal())
 
     def _current_signal(self) -> SignalCard | None:
         return self._signals_by_id.get(self._selected_signal_id)

@@ -128,19 +128,39 @@ def _fernet_key_path(vault_path: Path) -> Path:
     return vault_path.with_suffix(".key")
 
 
+def _get_or_create_fernet_key(kp: Path) -> bytes:
+    from cryptography.fernet import Fernet
+
+    if kp.exists():
+        return kp.read_bytes()
+    key_bytes = Fernet.generate_key()
+    if os.name != "nt":
+        try:
+            fd = os.open(str(kp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            return kp.read_bytes()
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(key_bytes)
+        try:
+            os.chmod(kp, 0o600)
+        except OSError:
+            pass
+        return key_bytes
+    kp.write_bytes(key_bytes)
+    try:
+        os.chmod(kp, 0o600)
+    except OSError:
+        pass
+    return key_bytes
+
+
 def _encrypt_bytes(plaintext: bytes, vault_path: Path) -> tuple[str, bytes]:
     if _dpapi_available():
         return "DPAPI", _dpapi_encrypt(plaintext)
     from cryptography.fernet import Fernet
 
     kp = _fernet_key_path(vault_path)
-    if not kp.exists():
-        kp.write_bytes(Fernet.generate_key())
-        try:
-            os.chmod(kp, 0o600)
-        except OSError:
-            pass
-    f = Fernet(kp.read_bytes())
+    f = Fernet(_get_or_create_fernet_key(kp))
     return "FERNET", f.encrypt(plaintext)
 
 
@@ -221,8 +241,8 @@ class LocalVault:
             "api_passphrase": api_passphrase.strip(),
         }
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        method, enc = _encrypt_bytes(raw, self.vault_path)
         self.vault_path.parent.mkdir(parents=True, exist_ok=True)
+        method, enc = _encrypt_bytes(raw, self.vault_path)
         envelope = {
             "version": 1,
             "method": method,

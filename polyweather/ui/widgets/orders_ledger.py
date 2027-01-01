@@ -143,6 +143,7 @@ class OrdersLedgerWidget(QWidget):
         self._cached_ledger_rows: list[dict[str, Any]] = []
         self._order_row_meta: list[tuple[str, bool]] = []
         self._pos_row_meta: list[tuple[str, bool]] = []
+        self._cloud_readonly: bool = False
 
         self._build_ui()
 
@@ -346,6 +347,43 @@ class OrdersLedgerWidget(QWidget):
         if self._last_db is not None:
             self.refresh_from_db(self._last_db, self._last_book_store)
 
+    def set_cloud_readonly_mode(self, cloud_active: bool) -> None:
+        self._cloud_readonly = bool(cloud_active)
+        ro = self._cloud_readonly
+
+        for r in range(self._orders_table.rowCount()):
+            wrap = self._orders_table.cellWidget(r, 10)
+            if wrap is None:
+                continue
+            for btn in wrap.findChildren(QPushButton):
+                if ro:
+                    btn.setEnabled(False)
+                    btn.setToolTip("云端统一账本只读模式：禁止在本地撤单")
+                else:
+                    btn.setEnabled(True)
+                    btn.setToolTip("撤销此未成交挂单")
+
+        for r in range(self._pos_table.rowCount()):
+            wrap = self._pos_table.cellWidget(r, 10)
+            if wrap is None:
+                continue
+            for btn in wrap.findChildren(QPushButton):
+                role = btn.property("btn_role")
+                if role == "merge":
+                    if ro:
+                        btn.setEnabled(False)
+                        btn.setToolTip("云端统一账本只读模式：禁止在本地合并持仓")
+                    else:
+                        btn.setEnabled(bool(btn.property("can_merge")))
+                        btn.setToolTip("双边 MERGE 合并为 $1.00 现金（需同一 condition_id 同时持有 YES 与 NO）")
+                elif role == "close":
+                    if ro:
+                        btn.setEnabled(False)
+                        btn.setToolTip("云端统一账本只读模式：禁止在本地平仓")
+                    else:
+                        btn.setEnabled(True)
+                        btn.setToolTip("按当前最优买价手动市价平仓")
+
     def _refresh_ledger_only(self) -> None:
         if self._last_db is not None and self._tabs.currentIndex() == 2:
             self._refresh_ledger(self._last_db)
@@ -465,12 +503,13 @@ class OrdersLedgerWidget(QWidget):
             self._set_cell(self._orders_table, r, 9, _short_ts(str(o.get("expires_at", ""))), mono, Qt.AlignmentFlag.AlignCenter, TEXT_MUTED)
 
             if is_open:
+                btn = None
                 if same_row:
                     wrap = self._orders_table.cellWidget(r, 10)
                     btn = wrap.findChild(QPushButton) if wrap is not None else None
                     if btn is not None:
                         btn.setProperty("order_id", order_id)
-                if not same_row or self._orders_table.cellWidget(r, 10) is None:
+                if not same_row or btn is None:
                     wrap = QWidget()
                     wl = QHBoxLayout(wrap)
                     wl.setContentsMargins(4, 2, 4, 2)
@@ -482,6 +521,12 @@ class OrdersLedgerWidget(QWidget):
                     btn.clicked.connect(self._on_cancel_btn_clicked)
                     wl.addWidget(btn)
                     self._orders_table.setCellWidget(r, 10, wrap)
+                if self._cloud_readonly:
+                    btn.setEnabled(False)
+                    btn.setToolTip("云端统一账本只读模式：禁止在本地撤单")
+                else:
+                    btn.setEnabled(True)
+                    btn.setToolTip("撤销此未成交挂单")
             else:
                 if self._orders_table.cellWidget(r, 10) is not None:
                     self._orders_table.removeCellWidget(r, 10)
@@ -507,7 +552,11 @@ class OrdersLedgerWidget(QWidget):
                 active_sides_by_cid.setdefault(cid, set()).add(side)
 
         one_legged_cnt = sum(1 for p in open_list if p.get("status") == "ONE_LEGGED_EXPOSED")
-        total_cost = sum(float(p.get("cost_usd", 0.0) or 0.0) for p in open_list)
+        total_cost = sum(
+            float(p.get("cost_usd", 0.0) or 0.0)
+            for p in open_list
+            if p.get("engine") != ENGINE_MERGE_SANDBOX
+        )
         total_upnl = 0.0
 
         self._pos_table.setRowCount(len(positions))
@@ -529,15 +578,14 @@ class OrdersLedgerWidget(QWidget):
             is_one_legged = status == "ONE_LEGGED_EXPOSED"
             can_merge = is_active and bool(condition_id) and ({"YES", "NO"}.issubset(active_sides_by_cid.get(condition_id, set())))
 
-            cur_px = float(p.get("current_price", entry_px) or entry_px)
+            cur_px = float(p["current_price"]) if p.get("current_price") is not None else entry_px
             if is_active:
                 bk = _lookup_book(book_store, str(p.get("token_id", "")))
-                if bk is not None:
-                    live_mark = bk.mid if bk.mid is not None else bk.best_bid
-                    if live_mark is not None:
-                        cur_px = float(live_mark)
+                if bk is not None and bk.best_bid is not None:
+                    cur_px = float(bk.best_bid)
                 pnl_val = (cur_px - entry_px) * shares - entry_fee
-                total_upnl += pnl_val
+                if engine != ENGINE_MERGE_SANDBOX:
+                    total_upnl += pnl_val
             else:
                 pnl_val = float(p.get("pnl_usd", 0.0) or 0.0)
 
@@ -579,8 +627,15 @@ class OrdersLedgerWidget(QWidget):
             )
             if is_active:
                 wrap = self._pos_table.cellWidget(r, 10) if same_row else None
-                btn_merge = wrap.findChild(QPushButton, "mergeBtn") if wrap is not None else None
-                btn_close = wrap.findChild(QPushButton, "closeBtn") if wrap is not None else None
+                btn_merge = None
+                btn_close = None
+                if wrap is not None:
+                    for b in wrap.findChildren(QPushButton):
+                        role = b.property("btn_role")
+                        if role == "merge":
+                            btn_merge = b
+                        elif role == "close":
+                            btn_close = b
                 if btn_merge is None or btn_close is None:
                     wrap = QWidget()
                     wl = QHBoxLayout(wrap)
@@ -590,15 +645,13 @@ class OrdersLedgerWidget(QWidget):
 
                     btn_merge = QPushButton("合并")
                     btn_merge.setObjectName("miniGreenBtn")
-                    btn_merge.setAccessibleName("mergeBtn")
-                    btn_merge.setToolTip("双边 MERGE 合并为 $1.00 现金（需同一 condition_id 同时持有 YES 与 NO）")
+                    btn_merge.setProperty("btn_role", "merge")
                     btn_merge.setCursor(Qt.CursorShape.PointingHandCursor)
                     btn_merge.clicked.connect(self._on_merge_btn_clicked)
 
                     btn_close = QPushButton("平仓")
                     btn_close.setObjectName("miniDangerBtn")
-                    btn_close.setAccessibleName("closeBtn")
-                    btn_close.setToolTip("按当前最优买价手动市价平仓")
+                    btn_close.setProperty("btn_role", "close")
                     btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
                     btn_close.clicked.connect(self._on_close_btn_clicked)
 
@@ -606,10 +659,19 @@ class OrdersLedgerWidget(QWidget):
                     wl.addWidget(btn_close)
                     self._pos_table.setCellWidget(r, 10, wrap)
 
-                # Set objectName only after widget styling or locate via properties cleanly
                 btn_merge.setProperty("condition_id", condition_id)
-                btn_merge.setEnabled(can_merge)
+                btn_merge.setProperty("can_merge", can_merge)
                 btn_close.setProperty("pos_id", pos_id)
+                if self._cloud_readonly:
+                    btn_merge.setEnabled(False)
+                    btn_merge.setToolTip("云端统一账本只读模式：禁止在本地合并持仓")
+                    btn_close.setEnabled(False)
+                    btn_close.setToolTip("云端统一账本只读模式：禁止在本地平仓")
+                else:
+                    btn_merge.setEnabled(can_merge)
+                    btn_merge.setToolTip("双边 MERGE 合并为 $1.00 现金（需同一 condition_id 同时持有 YES 与 NO）")
+                    btn_close.setEnabled(True)
+                    btn_close.setToolTip("按当前最优买价手动市价平仓")
             else:
                 if self._pos_table.cellWidget(r, 10) is not None:
                     self._pos_table.removeCellWidget(r, 10)

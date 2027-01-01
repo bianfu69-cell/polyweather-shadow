@@ -92,7 +92,8 @@ def _passive_maker_bid(
     if best_ask <= best_bid:
         return None
     tick = float(tick_size) if tick_size and float(tick_size) > 0.0 else TICK_SIZE
-    if (best_ask - best_bid) >= (2.0 * tick - 1e-9):
+    spread = best_ask - best_bid
+    if spread >= max(0.04, 3.0 * tick) - 1e-9:
         bid_px = _floor_tick(best_bid + tick, tick)
     else:
         bid_px = _floor_tick(best_bid, tick)
@@ -102,6 +103,48 @@ def _passive_maker_bid(
     if bid_px >= best_ask - 1e-9 or bid_px <= 0.0:
         return None
     return bid_px
+
+
+def compute_e2_toxic_cutoff_utc(event: WeatherEventData) -> str:
+    """Return UTC ISO timestamp (timespec='seconds') for Engine 2 local toxic-flow cutoff."""
+    try:
+        td = dt.date.fromisoformat(str(event.target_date))
+    except ValueError:
+        return ""
+    cutoff_time = dt.time(0, 0) if str(event.temp_mode).upper() == "LOW" else dt.time(9, 0)
+    tz: dt.tzinfo | None = None
+    if event.tz_name:
+        try:
+            tz = ZoneInfo(event.tz_name)
+        except Exception:
+            tz = None
+    if tz is None:
+        tz = dt.timezone(dt.timedelta(seconds=int(event.utc_offset_sec or 0)))
+    local_dt = dt.datetime.combine(td, cutoff_time, tzinfo=tz)
+    return local_dt.astimezone(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def _e2_rank_key(s: SignalCard) -> tuple[bool, float, float]:
+    ev_on_cost = (s.p_cal - s.limit_price) / max(s.limit_price, 0.05)
+    return (s.rejected_reason == "", ev_on_cost, s.edge_pct)
+
+
+def _l2_budget_shares(
+    prof_levels: list[tuple[float, float, float]],
+    budget_usd: float,
+) -> float:
+    rem_usd = max(0.0, float(budget_usd))
+    total_shares = 0.0
+    for lv_px, lv_sz, lv_fee in prof_levels:
+        if rem_usd <= 1e-9:
+            break
+        unit_cost = lv_px + lv_fee
+        if unit_cost <= 0.0:
+            continue
+        take = min(lv_sz, rem_usd / unit_cost)
+        total_shares += take
+        rem_usd -= take * unit_cost
+    return math.floor((total_shares + 1e-12) * 100.0) / 100.0
 
 
 def _parse_local_hour_min(local_now_str: str) -> tuple[int, int] | None:
@@ -147,6 +190,7 @@ def generate_signals(
     """Generate actionable ranked signals across all enabled engines."""
     now = utc_now_iso()
     signals: list[SignalCard] = []
+    e2_best_by_slug: dict[str, SignalCard] = {}
 
     for event in events:
         metar = event.metar
@@ -170,13 +214,14 @@ def generate_signals(
         nws_veto = is_us_station and (event.nws_temp is None or event.nws_agrees is False)
 
         e2_time_blocked = False
-        if local_min is not None and 48 <= local_min <= 58:
-            e2_time_blocked = True
-        elif day_status == "IN_PROGRESS":
+        if day_status == "IN_PROGRESS":
             # Avoid midday/afternoon live METAR toxic-flow adverse selection (rain/clouds):
+            # - Pre-METAR :48-:58 release blackout applies strictly to IN_PROGRESS days.
             # - LOW markets on IN_PROGRESS days are completely skipped (overnight min unfolding/done).
             # - HIGH markets on IN_PROGRESS days only allow early morning (< 09:00 local) pre-heating.
-            if event.temp_mode.upper() == "LOW":
+            if local_min is not None and 48 <= local_min <= 58:
+                e2_time_blocked = True
+            elif event.temp_mode.upper() == "LOW":
                 e2_time_blocked = True
             elif local_hour is None or local_hour >= 9:
                 e2_time_blocked = True
@@ -192,8 +237,7 @@ def generate_signals(
             and not nws_veto
             and not e2_time_blocked
         )
-
-        e2_best_by_side: dict[str, SignalCard] = {}
+        e2_expires_cap = compute_e2_toxic_cutoff_utc(event) if e2_event_ok else ""
 
         for b in event.buckets:
             yes_book = books.get(b.yes_token_id) or b.yes_book
@@ -230,6 +274,7 @@ def generate_signals(
                     best_ask = float(sorted_asks[0].price)
                     if 0.01 <= best_ask < 1.0:
                         # Measure profitable share depth across ascending L2 ask levels
+                        prof_levels: list[tuple[float, float, float]] = []
                         prof_shares = 0.0
                         prof_depth_usd = 0.0
                         for lv in sorted_asks:
@@ -239,34 +284,30 @@ def generate_signals(
                                 continue
                             lv_fee = _taker_fee_per_share(lv_px) if b.fees_enabled else 0.0
                             if (1.0 - lv_px - lv_fee) >= cfg.e1_min_edge:
+                                prof_levels.append((lv_px, lv_sz, lv_fee))
                                 prof_shares += lv_sz
                                 prof_depth_usd += lv_px * lv_sz
                             else:
                                 break
 
                         if prof_shares >= req_min - 1e-6:
-                            desired_shares, _, size_rej = compute_valid_order_size(
-                                best_ask,
-                                cfg,
-                                min_shares=b.order_min_size,
-                                include_taker_fee=b.fees_enabled,
-                            )
-                            fill_target = (
-                                math.floor(min(desired_shares, prof_shares) * 100.0) / 100.0
-                                if desired_shares > 0.0
-                                else req_min
-                            )
+                            target_budget = cfg.min_trade_usd + 0.5 * (cfg.max_trade_usd - cfg.min_trade_usd)
+                            budget_shares = _l2_budget_shares(prof_levels, target_budget)
+                            max_budget_shares = _l2_budget_shares(prof_levels, cfg.max_trade_usd)
+                            prof_shares_cap = math.floor((prof_shares + 1e-12) * 100.0) / 100.0
+
+                            fill_target = max(req_min, min(budget_shares, prof_shares_cap))
+                            if max_budget_shares >= req_min - 1e-6:
+                                fill_target = min(fill_target, max_budget_shares)
+                            fill_target = max(req_min, min(fill_target, prof_shares_cap))
+
                             if fill_target >= req_min - 1e-6:
                                 rem = fill_target
                                 raw_cost = 0.0
                                 marginal_ask_px = best_ask
-                                for lv in sorted_asks:
+                                for lv_px, lv_sz, _ in prof_levels:
                                     if rem <= 1e-9:
                                         break
-                                    lv_px = float(lv.price)
-                                    lv_sz = float(lv.size)
-                                    if lv_sz <= 0.0:
-                                        continue
                                     take = min(rem, lv_sz)
                                     raw_cost += take * lv_px
                                     marginal_ask_px = lv_px
@@ -279,14 +320,12 @@ def generate_signals(
                                     if net_edge >= cfg.e1_min_edge:
                                         est_fee = round(fill_target * fee_per_sh, 4)
                                         est_cost = round(raw_cost + est_fee, 4)
-                                        rej = size_rej
+                                        rej = ""
                                         shares_out = fill_target
-                                        if rej == "" and est_cost > cfg.max_trade_usd + 1e-6:
+                                        if est_cost > cfg.max_trade_usd + 1e-6:
                                             rej = (
-                                                f"L2吃单含费总额${est_cost:.2f}超单笔${cfg.max_trade_usd:.2f}上限"
+                                                f"不满足最低{req_min:.0f}份且超单笔${cfg.max_trade_usd:.2f}上限(需${est_cost:.2f})"
                                             )
-                                            shares_out = 0.0
-                                        elif rej != "":
                                             shares_out = 0.0
 
                                         obs_txt = ""
@@ -353,7 +392,7 @@ def generate_signals(
                     else ("分歧✗" if event.nws_agrees is False else "无NWS")
                 )
 
-                bucket_candidates: list[tuple[float, SignalCard]] = []
+                bucket_candidates: list[SignalCard] = []
 
                 # Passive YES (12c - 55c)
                 if yes_book is not None and yes_book.best_bid is not None and yes_book.best_ask is not None:
@@ -367,7 +406,7 @@ def generate_signals(
                         and y_mid is not None
                     ):
                         edge_y = b.p_cal - y_bid
-                        alpha_y = b.p_cal - y_mid
+                        alpha_y = b.p_cal - max(y_mid, float(b.p_market))
                         y_bid_usd = yes_book.top_bid_usd()
                         y_ask_usd = yes_book.top_ask_usd()
                         if (
@@ -420,17 +459,18 @@ def generate_signals(
                                 order_min_size=req_min,
                                 complement_token_id=b.no_token_id,
                                 p_side_mid=round(y_mid, 4),
+                                expires_cap_iso=e2_expires_cap,
                             )
-                            bucket_candidates.append((edge_y, sig_y))
+                            bucket_candidates.append(sig_y)
 
-                # Passive NO (70c - 92c)
+                # Passive NO (70c - 82c)
                 if no_book is not None and no_book.best_bid is not None and no_book.best_ask is not None:
                     n_spread = no_book.best_ask - no_book.best_bid
                     n_bid = _passive_maker_bid(no_book.best_bid, no_book.best_ask, tick)
                     n_mid = no_book.mid
                     if (
                         n_bid is not None
-                        and 0.70 <= n_bid <= 0.92
+                        and 0.70 <= n_bid <= 0.82
                         and n_spread <= cfg.e2_max_spread_no + 1e-9
                         and n_mid is not None
                     ):
@@ -438,11 +478,13 @@ def generate_signals(
                         p_no_mkt = 1.0 - b.p_market
                         p_no_cal = 1.0 - b.p_cal
                         edge_n = p_no_cal - n_bid
-                        alpha_n = p_no_cal - n_mid
+                        ev_on_cost_n = edge_n / max(n_bid, 0.05)
+                        alpha_n = p_no_cal - max(n_mid, 1.0 - float(b.p_market))
                         n_bid_usd = no_book.top_bid_usd()
                         n_ask_usd = no_book.top_ask_usd()
                         if (
                             edge_n >= cfg.e2_no_min_edge
+                            and ev_on_cost_n >= 0.08
                             and alpha_n >= cfg.e2_min_alpha
                             and n_bid_usd >= cfg.e2_min_depth_usd * 0.5
                             and n_ask_usd >= cfg.e2_min_depth_usd * 0.5
@@ -491,19 +533,16 @@ def generate_signals(
                                 order_min_size=req_min,
                                 complement_token_id=b.yes_token_id,
                                 p_side_mid=round(n_mid, 4),
+                                expires_cap_iso=e2_expires_cap,
                             )
-                            bucket_candidates.append((edge_n, sig_n))
+                            bucket_candidates.append(sig_n)
 
-                # At most 1 side (highest edge) per condition_id
+                # At most 1 Engine 2 signal per event.slug (prevents correlated double-betting)
                 if bucket_candidates:
-                    bucket_candidates.sort(key=lambda item: (item[1].rejected_reason != "", -item[0]))
-                    chosen_sig = bucket_candidates[0][1]
-                    prev = e2_best_by_side.get(chosen_sig.side)
-                    if prev is None or (
-                        (chosen_sig.rejected_reason == "", chosen_sig.edge_pct)
-                        > (prev.rejected_reason == "", prev.edge_pct)
-                    ):
-                        e2_best_by_side[chosen_sig.side] = chosen_sig
+                    chosen_sig = max(bucket_candidates, key=_e2_rank_key)
+                    prev = e2_best_by_slug.get(event.slug)
+                    if prev is None or _e2_rank_key(chosen_sig) > _e2_rank_key(prev):
+                        e2_best_by_slug[event.slug] = chosen_sig
 
             # ------------------------------------------------------------------
             # Engine 3: Dual-sided Maker Pair MERGE Sandbox (Shadow-only)
@@ -599,7 +638,6 @@ def generate_signals(
                             )
                         )
 
-        signals.extend(e2_best_by_side.values())
-
+    signals.extend(e2_best_by_slug.values())
     signals.sort(key=lambda s: (s.rejected_reason != "", _GRADE_RANK.get(s.grade, 9), -s.edge_pct))
     return signals

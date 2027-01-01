@@ -152,6 +152,7 @@ class TopBarWidget(QWidget):
         self._kill_reason = ""
         self._trading_mode = "SHADOW"
         self._cloud_enabled = False
+        self._cloud_readonly = False
         self._cloud_state = "OFF"
         self._flash_phase = False
         self._flash_timer = QTimer(self)
@@ -299,10 +300,21 @@ class TopBarWidget(QWidget):
         self._apply_pause_visuals(checked)
         self.pause_toggled.emit(checked)
 
+    def set_cloud_readonly_mode(self, cloud_active: bool) -> None:
+        self._cloud_readonly = bool(cloud_active)
+        if self._cloud_readonly:
+            self._btn_pause.setEnabled(False)
+            self._btn_pause.setToolTip("云端统一账本只读模式：本地已停止独立扫描，由云端定时运行")
+        else:
+            self._btn_pause.setEnabled(True)
+            self._btn_pause.setToolTip("暂停/恢复策略自动扫描与影子挂单")
+        self._apply_kill_button_style(self._kill_tripped)
+
     def _apply_kill_button_style(self, tripped: bool) -> None:
+        is_cloud = self._cloud_readonly or self._cloud_enabled
         if tripped:
             self._btn_kill.setText("🔓 解除急停")
-            if self._cloud_enabled:
+            if is_cloud:
                 self._btn_kill.setToolTip(
                     "云端急停已激活：请前往 GitHub Actions -> PolyWeather Cloud Shadow -> Run workflow 勾选 unlock_kill_switch 解除"
                 )
@@ -315,7 +327,12 @@ class TopBarWidget(QWidget):
             )
         else:
             self._btn_kill.setText("⛔ 一键急停")
-            self._btn_kill.setToolTip("立即触发全局急停：撤销全部挂单并停止自动下单")
+            if (self._cloud_readonly or self._cloud_enabled) and self._trading_mode != "LIVE":
+                self._btn_kill.setToolTip(
+                    "云端统一账本只读模式：云端由 GitHub Actions 托管；如需触发/解除急停请在云端工作流操作"
+                )
+            else:
+                self._btn_kill.setToolTip("立即触发全局急停：撤销全部挂单并停止自动下单")
             self._btn_kill.setStyleSheet("QPushButton#killBtn { padding: 4px 10px; }")
 
     def _apply_mode_style(self, trading_mode: str, tripped: bool, reason: str = "") -> None:

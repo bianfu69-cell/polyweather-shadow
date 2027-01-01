@@ -145,7 +145,8 @@ class TerminalDB:
                     expires_at TEXT DEFAULT '',
                     complement_token_id TEXT DEFAULT '',
                     tick_size REAL DEFAULT 0.001,
-                    entry_spread REAL DEFAULT 0.0
+                    entry_spread REAL DEFAULT 0.0,
+                    p_ens REAL DEFAULT 0.0
                 )
                 """
             )
@@ -265,6 +266,7 @@ class TerminalDB:
             self._ensure_column("orders", "complement_token_id", "TEXT DEFAULT ''")
             self._ensure_column("orders", "tick_size", "REAL DEFAULT 0.001")
             self._ensure_column("orders", "entry_spread", "REAL DEFAULT 0.0")
+            self._ensure_column("orders", "p_ens", "REAL DEFAULT 0.0")
             self._ensure_column("positions", "entry_spread", "REAL DEFAULT 0.0")
             self._ensure_column("bss_samples", "condition_id", "TEXT DEFAULT ''")
             self._ensure_column("bss_samples", "p_ens", "REAL DEFAULT 0.0")
@@ -487,14 +489,16 @@ class TerminalDB:
     def insert_order(self, order: dict[str, Any]) -> None:
         if not order:
             return
-        cols = list(order.keys())
+        payload = dict(order)
+        payload["p_ens"] = float(order.get("p_ens") or 0.0)
+        cols = list(payload.keys())
         placeholders = ",".join("?" for _ in cols)
         with self._tx():
             if self._closed:
                 return
             self._conn.execute(
                 f"INSERT OR REPLACE INTO orders ({','.join(cols)}) VALUES ({placeholders})",
-                [order[c] for c in cols],
+                [payload[c] for c in cols],
             )
 
     def update_order(self, order_id: str, **fields: Any) -> None:
@@ -1019,7 +1023,7 @@ class TerminalDB:
             rows = self._conn.execute(
                 """
                 SELECT bias_val, unit FROM bias_history
-                WHERE icao=? AND temp_mode=? AND obs_date != ?
+                WHERE icao=? AND temp_mode=? AND obs_date < ? AND samples >= 4
                 ORDER BY obs_date DESC LIMIT ?
                 """,
                 (icao, temp_mode, exclude_date, limit),
@@ -1049,7 +1053,7 @@ class TerminalDB:
         max_bias_days: int = 30,
     ) -> None:
         cutoff_date = (
-            dt.datetime.now() - dt.timedelta(days=max(1, int(max_bias_days)))
+            dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=max(1, int(max_bias_days)))
         ).strftime("%Y-%m-%d")
         with self._tx():
             if self._closed:

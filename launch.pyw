@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import threading
+import time
 import traceback
 from pathlib import Path
 from typing import TextIO
@@ -31,11 +32,13 @@ class _RotatingUtf8Stream:
 
     encoding = "utf-8"
     errors = "replace"
+    _ROTATE_FAIL_COOLDOWN_SEC = 30.0
 
     def __init__(self, path: Path, max_bytes: int = _MAX_LOG_BYTES) -> None:
         self._path = path
         self._max_bytes = max_bytes
         self._lock = threading.Lock()
+        self._last_rotate_fail_mono: float = 0.0
         self._stream: TextIO = self._open_stream()
 
     def _open_stream(self) -> TextIO:
@@ -47,6 +50,9 @@ class _RotatingUtf8Stream:
 
     def _rotate_if_needed(self) -> None:
         try:
+            if self._last_rotate_fail_mono > 0.0:
+                if (time.monotonic() - self._last_rotate_fail_mono) < self._ROTATE_FAIL_COOLDOWN_SEC:
+                    return
             if self._path.exists() and self._path.stat().st_size >= self._max_bytes:
                 try:
                     self._stream.close()
@@ -55,8 +61,9 @@ class _RotatingUtf8Stream:
                 backup = self._path.with_suffix(".log.1")
                 try:
                     os.replace(self._path, backup)
+                    self._last_rotate_fail_mono = 0.0
                 except Exception:
-                    pass
+                    self._last_rotate_fail_mono = time.monotonic()
                 self._stream = self._open_stream()
         except Exception:
             pass
@@ -106,20 +113,29 @@ def _install_stdio_and_hooks() -> None:
         ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
         redacted = _redact_secrets(f"[{ts}] {prefix}\n{tb_text}\n")
-        try:
-            if _log_stream is not None:
+        if _log_stream is not None:
+            try:
                 _log_stream.write(redacted)
-            else:
+            except Exception:
+                pass
+        else:
+            try:
                 _EARLY_DATA_DIR.mkdir(parents=True, exist_ok=True)
                 if _EARLY_LOG_PATH.exists() and _EARLY_LOG_PATH.stat().st_size >= _MAX_LOG_BYTES:
-                    os.replace(_EARLY_LOG_PATH, _EARLY_LOG_PATH.with_suffix(".log.1"))
+                    try:
+                        os.replace(_EARLY_LOG_PATH, _EARLY_LOG_PATH.with_suffix(".log.1"))
+                    except Exception:
+                        pass
                 with open(_EARLY_LOG_PATH, "a", encoding="utf-8", errors="replace") as f:
                     f.write(redacted)
-                if sys.stderr is not None:
+            except Exception:
+                pass
+            if sys.stderr is not None:
+                try:
                     sys.stderr.write(redacted)
                     sys.stderr.flush()
-        except Exception:
-            pass
+                except Exception:
+                    pass
         return redacted
 
     def _sys_excepthook(exc_type, exc_value, exc_tb) -> None:
@@ -228,34 +244,65 @@ def main() -> int:
     QLocalServer.removeServer(server_name)
     ipc_server = QLocalServer(app)
     ipc_listening = ipc_server.listen(server_name)
+    pending_ipc: list[bytes] = []
     window_ref: list[object] = []
 
+    def _read_ipc_payload(conn) -> bytes:
+        from PySide6.QtNetwork import QLocalSocket
+
+        buf = bytearray()
+        deadline = time.monotonic() + 0.25
+        while True:
+            if conn.bytesAvailable() > 0:
+                chunk = bytes(conn.readAll().data())
+                if chunk:
+                    buf.extend(chunk)
+                    if b"\n" in buf or b"RAISE" in buf:
+                        break
+            rem_ms = int((deadline - time.monotonic()) * 1000)
+            if rem_ms <= 0:
+                break
+            if conn.state() != QLocalSocket.LocalSocketState.ConnectedState:
+                if conn.bytesAvailable() > 0:
+                    buf.extend(bytes(conn.readAll().data()))
+                break
+            if not conn.waitForReadyRead(min(50, rem_ms)):
+                if conn.bytesAvailable() > 0:
+                    buf.extend(bytes(conn.readAll().data()))
+                    if b"\n" in buf or b"RAISE" in buf:
+                        break
+                if conn.state() != QLocalSocket.LocalSocketState.ConnectedState:
+                    break
+        return bytes(buf)
+
+    def _dispatch_ipc_payload(data: bytes) -> None:
+        if not window_ref:
+            if data:
+                pending_ipc.append(data)
+            return
+        win = window_ref[0]
+        if getattr(win, "_quitting", False):
+            return
+        if b"SYNC_CLOUD" in data:
+            win.orchestrator.sync_from_cloud_now(force=True)
+        elif b"RAISE" in data:
+            if win.isMinimized():
+                win.setWindowState(win.windowState() & ~Qt.WindowState.WindowMinimized)
+            win.show()
+            win.raise_()
+            win.activateWindow()
+
     def _on_ipc_conn() -> None:
-        payloads: list[bytes] = []
         while ipc_server.hasPendingConnections():
             conn = ipc_server.nextPendingConnection()
             if conn is None:
                 continue
             try:
-                if conn.bytesAvailable() == 0:
-                    conn.waitForReadyRead(100)
-                payloads.append(conn.readAll().data())
+                data = _read_ipc_payload(conn)
                 conn.disconnectFromServer()
             finally:
                 conn.deleteLater()
-        if not window_ref:
-            return
-        win = window_ref[0]
-        if getattr(win, "_quitting", False):
-            return
-        if b"SYNC_CLOUD" in b"".join(payloads):
-            win.orchestrator.sync_from_cloud_now(force=True)
-            return
-        if win.isMinimized():
-            win.setWindowState(win.windowState() & ~Qt.WindowState.WindowMinimized)
-        win.show()
-        win.raise_()
-        win.activateWindow()
+            _dispatch_ipc_payload(data)
 
     if ipc_listening:
         ipc_server.newConnection.connect(_on_ipc_conn)
@@ -280,6 +327,9 @@ def main() -> int:
     orchestrator = TerminalOrchestrator(db, vault)
     window = MainWindow(orchestrator, ipc_server=ipc_server)
     window_ref.append(window)
+    for pending_payload in pending_ipc:
+        _dispatch_ipc_payload(pending_payload)
+    pending_ipc.clear()
 
     def _cleanup() -> None:
         try:

@@ -72,6 +72,15 @@ def _is_valid_tick(price: float, tick_size: float) -> bool:
     return abs(price - n * tick_size) <= 1e-6
 
 
+def _is_thin_book_noise(bk: OrderBookSnapshot) -> bool:
+    return (
+        bk.best_bid is not None
+        and bk.spread is not None
+        and bk.spread > 0.25
+        and bk.best_bid <= 0.02
+    )
+
+
 def _calc_bid_vwap(book: OrderBookSnapshot | None, shares: float) -> tuple[float | None, float]:
     if book is None or not book.bids or shares <= 0.0:
         return None, 0.0
@@ -106,6 +115,7 @@ class ShadowBroker:
         self._latest_books: dict[str, OrderBookSnapshot] = {}
         self._active_order_tokens: set[str] = set()
         self._one_legged_pos_ids: set[str] = set()
+        self._open_pos_tokens: set[str] = set()
         self._reject_log_cooldown: dict[tuple[str, str], float] = {}
         self._cooldowns: dict[tuple[str, str, str], float] = {}
         self._rebuild_active_caches_locked()
@@ -125,8 +135,17 @@ class ShadowBroker:
                 tokens.add(comp)
         self._active_order_tokens = tokens
 
-        exposed = self.db.get_positions(statuses=("ONE_LEGGED_EXPOSED",), limit=1000)
-        self._one_legged_pos_ids = {str(p["pos_id"]) for p in exposed if p.get("pos_id")}
+        active_pos = self.db.get_positions(statuses=("OPEN", "ONE_LEGGED_EXPOSED"), limit=2000)
+        self._one_legged_pos_ids = {
+            str(p["pos_id"])
+            for p in active_pos
+            if p.get("status") == "ONE_LEGGED_EXPOSED" and p.get("pos_id")
+        }
+        self._open_pos_tokens = {
+            str(p.get("token_id") or "").strip()
+            for p in active_pos
+            if str(p.get("token_id") or "").strip()
+        }
 
     def _update_book_if_newer_locked(self, book: OrderBookSnapshot) -> None:
         tid = str(book.token_id or "").strip()
@@ -182,6 +201,13 @@ class ShadowBroker:
     def has_active_interest(self, token_id: str) -> bool:
         with self._lock:
             return bool(self._one_legged_pos_ids) or (token_id in self._active_order_tokens)
+
+    def has_open_position_token(self, token_id: str) -> bool:
+        tid = str(token_id or "").strip()
+        if not tid:
+            return False
+        with self._lock:
+            return tid in self._open_pos_tokens
 
     def _get_ledger_cash_locked(self, engine: str) -> float:
         if engine == ENGINE_MERGE_SANDBOX:
@@ -287,6 +313,7 @@ class ShadowBroker:
             self.cfg.clamp_bounds()
             self._active_order_tokens.clear()
             self._one_legged_pos_ids.clear()
+            self._open_pos_tokens.clear()
             self._cooldowns.clear()
             self._reject_log_cooldown.clear()
             with self.db.transaction():
@@ -328,12 +355,13 @@ class ShadowBroker:
             self._rebuild_active_caches_locked()
 
             # Verify cash conservation for main & sandbox ledgers
-            all_open_orders = self.db.get_orders(statuses=("OPEN_ORDER",), limit=2000)
             all_open_pos = self.db.get_positions(statuses=("OPEN", "ONE_LEGGED_EXPOSED"), limit=2000)
 
             main_init = self.db.get_shadow_initial_bankroll(self.cfg.initial_bankroll_usd)
             main_cash = self.db.get_cash_usd(self.cfg.initial_bankroll_usd)
-            main_res = sum(float(o["reserved_usd"]) for o in all_open_orders if o["engine"] != ENGINE_MERGE_SANDBOX)
+            main_res = float(
+                self.db.get_open_orders_summary_sql(exclude_engine=ENGINE_MERGE_SANDBOX).get("reserved_usd", 0.0)
+            )
             main_open_cost = sum(float(p["cost_usd"]) for p in all_open_pos if p["engine"] != ENGINE_MERGE_SANDBOX)
             main_realized = float(
                 self.db.get_positions_summary_sql(exclude_engine=ENGINE_MERGE_SANDBOX).get("realized_pnl_usd", 0.0)
@@ -346,7 +374,9 @@ class ShadowBroker:
 
             sb_init = self.db.get_sandbox_initial_bankroll(self.cfg.sandbox_bankroll_usd)
             sb_cash = self.db.get_sandbox_cash_usd(self.cfg.sandbox_bankroll_usd)
-            sb_res = sum(float(o["reserved_usd"]) for o in all_open_orders if o["engine"] == ENGINE_MERGE_SANDBOX)
+            sb_res = float(
+                self.db.get_open_orders_summary_sql(only_engine=ENGINE_MERGE_SANDBOX).get("reserved_usd", 0.0)
+            )
             sb_open_cost = sum(float(p["cost_usd"]) for p in all_open_pos if p["engine"] == ENGINE_MERGE_SANDBOX)
             sb_realized = float(
                 self.db.get_positions_summary_sql(only_engine=ENGINE_MERGE_SANDBOX).get("realized_pnl_usd", 0.0)
@@ -419,19 +449,16 @@ class ShadowBroker:
         if any(p["condition_id"] == condition_id and p["engine"] != ENGINE_MERGE_SANDBOX for p in open_positions):
             return True
 
-        # Engine 2: also prevent stacking multiple adjacent buckets on the same (event_slug, side)
+        # Engine 2: 1 bet per event_slug regardless of side
         if engine == ENGINE_WEATHER_MAKER and event_slug:
-            side_u = str(side).upper()
             if any(
                 o.get("event_slug") == event_slug
-                and str(o.get("side", "")).upper() == side_u
                 and o["engine"] == ENGINE_WEATHER_MAKER
                 for o in open_orders
             ):
                 return True
             if any(
                 p.get("event_slug") == event_slug
-                and str(p.get("side", "")).upper() == side_u
                 and p["engine"] == ENGINE_WEATHER_MAKER
                 for p in open_positions
             ):
@@ -590,7 +617,16 @@ class ShadowBroker:
         )
         now_dt = dt.datetime.now(dt.timezone.utc)
         ttl = int(self.cfg.e2_order_ttl_sec)
-        expires_at = (now_dt + dt.timedelta(seconds=ttl)).isoformat(timespec="seconds")
+        exp_dt = now_dt + dt.timedelta(seconds=ttl)
+        cap_iso = str(getattr(sig, "expires_cap_iso", "") or "").strip()
+        if cap_iso:
+            cap_dt = _parse_iso(cap_iso)
+            if cap_dt is not None:
+                cap_dt = cap_dt.astimezone(dt.timezone.utc)
+                if cap_dt <= now_dt:
+                    return self._reject_locked(sig, "已超过该场次防毒流截止时刻", auto_exec=auto_exec)
+                exp_dt = min(exp_dt, cap_dt)
+        expires_at = exp_dt.isoformat(timespec="seconds")
         order_id = f"ORD-{uuid.uuid4().hex[:10].upper()}"
         new_cash = round(cash - cost, 4)
 
@@ -624,6 +660,7 @@ class ShadowBroker:
                     "pair_group_id": "",
                     "p_model": sig.p_cal,
                     "p_market": sig.p_market,
+                    "p_ens": float(sig.p_ens),
                     "reason_cn": sig.reason_cn,
                     "ttl_sec": ttl,
                     "expires_at": expires_at,
@@ -816,6 +853,7 @@ class ShadowBroker:
                 cash_after=new_cash,
                 detail_cn=f"吃单成交 {pos_id} | VWAP {vwap*100:.2f}¢ | 费${fee:.4f} | {sig.reason_cn}",
             )
+            self._open_pos_tokens.add(sig.token_id)
 
         return True, f"吃单成交 {pos_id} ({sig.city} {sig.bucket_label} {sig.side} {shares:.2f}@{vwap*100:.2f}¢)"
 
@@ -968,11 +1006,13 @@ class ShadowBroker:
     # ------------------------------------------------------------------
     # Fill simulation: FIFO trade prints & book crosses
     # ------------------------------------------------------------------
-    def _fill_maker_order_locked(self, order: dict[str, Any], trigger_reason: str) -> str:
+    def _fill_maker_order_locked(
+        self, order: dict[str, Any], trigger_reason: str, *, fill_ts: str | None = None
+    ) -> str:
         fill_px = float(order["limit_price"])
         shares = float(order["shares"])
         cost = round(float(order["reserved_usd"]), 4)
-        now = utc_now_iso()
+        now = fill_ts or utc_now_iso()
         pos_id = f"POS-{uuid.uuid4().hex[:10].upper()}"
         entry_spread = float(order.get("entry_spread") or 0.0)
 
@@ -1025,6 +1065,7 @@ class ShadowBroker:
                     p_model=float(order["p_model"]),
                     p_market=float(order["p_market"]),
                     condition_id=order["condition_id"],
+                    p_ens=float(order.get("p_ens") or 0.0),
                 )
 
             cash = self._get_ledger_cash_locked(order["engine"])
@@ -1379,20 +1420,28 @@ class ShadowBroker:
 
                 limit_px = float(o["limit_price"])
                 shares = float(o["shares"])
+                min_fill_sz = min(shares, 1.0)
+                fill_ts = trade_dt.isoformat(timespec="seconds") if (replay_mode and trade_dt is not None) else None
                 is_direct = trade.token_id == o["token_id"]
                 is_comp = bool(o.get("complement_token_id")) and trade.token_id == o.get("complement_token_id")
 
-                if is_direct and t_px < limit_px - 1e-6:
+                if is_direct and t_px < limit_px - 1e-6 and t_sz >= min_fill_sz:
                     tag = "历史回放成交价击穿" if replay_mode else "成交价击穿"
                     events.append(
-                        self._fill_maker_order_locked(o, f"{tag} {t_px*100:.1f}¢ < {limit_px*100:.1f}¢")
+                        self._fill_maker_order_locked(
+                            o,
+                            f"{tag} {t_px*100:.1f}¢ < {limit_px*100:.1f}¢",
+                            fill_ts=fill_ts,
+                        )
                     )
-                elif replay_mode and is_comp and t_px > (1.0 - limit_px) + 1e-6:
+                elif is_comp and t_side == "BUY" and t_px > (1.0 - limit_px) + 1e-6 and t_sz >= min_fill_sz:
+                    tag = "历史回放镜像成交价击穿" if replay_mode else "镜像成交价击穿"
                     equiv_px = max(0.0, 1.0 - t_px)
                     events.append(
                         self._fill_maker_order_locked(
                             o,
-                            f"历史回放镜像成交价击穿 {equiv_px*100:.1f}¢ < {limit_px*100:.1f}¢",
+                            f"{tag} {equiv_px*100:.1f}¢ < {limit_px*100:.1f}¢",
+                            fill_ts=fill_ts,
                         )
                     )
                 elif (is_direct and t_side == "SELL" and abs(t_px - limit_px) <= 1e-6) or (
@@ -1405,6 +1454,7 @@ class ShadowBroker:
                             self._fill_maker_order_locked(
                                 o,
                                 f"{prefix}同价{'镜像' if is_comp else ''}{limit_px*100:.1f}¢排队及自身份额消化完毕",
+                                fill_ts=fill_ts,
                             )
                         )
                     else:
@@ -1433,13 +1483,21 @@ class ShadowBroker:
                         if msg:
                             events.append(msg)
                         continue
-                    if book.best_ask is not None and float(book.best_ask) <= float(o["limit_price"]) + 1e-6:
-                        events.append(
-                            self._fill_maker_order_locked(
-                                o,
-                                f"盘口卖一穿越 {book.best_ask*100:.1f}¢ <= {float(o['limit_price'])*100:.1f}¢",
-                            )
+                    limit_px = float(o["limit_price"])
+                    shares = float(o["shares"])
+                    if book.best_ask is not None and float(book.best_ask) <= limit_px + 1e-6:
+                        avail = sum(
+                            float(lv.size)
+                            for lv in book.asks
+                            if float(lv.price) <= limit_px + 1e-6
                         )
+                        if avail >= shares - 1e-6:
+                            events.append(
+                                self._fill_maker_order_locked(
+                                    o,
+                                    f"盘口卖一穿越 {book.best_ask*100:.1f}¢ <= {limit_px*100:.1f}¢",
+                                )
+                            )
 
             if self._one_legged_pos_ids:
                 events.extend(self._check_one_legged_risk_locked({book.token_id: book}))
@@ -1641,8 +1699,14 @@ class ShadowBroker:
             self._rebuild_active_caches_locked()
             return True, f"已结算 {pos_id}: {status} (PnL ${pnl:+.4f})"
 
-    def tick_housekeeping(self, books: dict[str, OrderBookSnapshot]) -> list[str]:
+    def tick_housekeeping(
+        self,
+        books: dict[str, OrderBookSnapshot],
+        *,
+        skip_expire_cids: set[str] | None = None,
+    ) -> list[str]:
         events: list[str] = []
+        skip_cids = skip_expire_cids or set()
         with self._lock:
             for bk in books.values():
                 self._update_book_if_newer_locked(bk)
@@ -1651,6 +1715,8 @@ class ShadowBroker:
             # 1) Expire timed-out resting Maker orders
             open_orders = self.db.get_orders(statuses=("OPEN_ORDER",), limit=2000)
             for o in open_orders:
+                if skip_cids and str(o.get("condition_id") or "") in skip_cids:
+                    continue
                 exp = _parse_iso(o.get("expires_at", ""))
                 if exp is None or now_dt >= exp:
                     msg = self._cancel_order_locked(o, "挂单TTL到期自动撤单", action="EXPIRE")
@@ -1663,6 +1729,8 @@ class ShadowBroker:
             for p in open_pos:
                 bk = books.get(p["token_id"]) or self._latest_books.get(p["token_id"])
                 if bk is not None and bk.best_bid is not None:
+                    if _is_thin_book_noise(bk):
+                        continue
                     px = round(float(bk.best_bid), 4)
                     if abs(px - float(p["current_price"])) > 1e-4:
                         mtm_updates.append((p["pos_id"], px))
@@ -1717,6 +1785,8 @@ class ShadowBroker:
             def _mtm_px(pos: dict[str, Any]) -> float:
                 bk = self._latest_books.get(pos["token_id"])
                 if bk is not None and bk.best_bid is not None:
+                    if bk.spread is not None and bk.spread > 0.25 and bk.best_bid <= 0.02:
+                        return float(pos["current_price"])
                     return float(bk.best_bid)
                 return float(pos["current_price"])
 
